@@ -7,7 +7,7 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
-import com.photolens.R
+import com.photolens.data.model.JsonModel
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,7 +23,8 @@ data class DownloadProgress(
     val speedBps: Long = 0L,
     val estimatedSecondsRemaining: Long = 0L,
     val error: String? = null,
-    val isComplete: Boolean = false
+    val isComplete: Boolean = false,
+    val modelId: String? = null
 )
 
 @AndroidEntryPoint
@@ -44,20 +45,17 @@ class ModelDownloadService : Service() {
     val progress: StateFlow<DownloadProgress> = _progress
 
     companion object {
-        const val MODEL_URL = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm"
-        const val MODEL_FILENAME = "gemma-4-E2B-it.litertlm"
-        const val TEMP_FILENAME = "gemma-4-E2B-it.litertlm.tmp"
         const val CHANNEL_ID = "model_download_channel"
         const val NOTIFICATION_ID = 1001
 
-        fun getModelFile(context: Context): File =
-            File(context.filesDir, MODEL_FILENAME)
+        fun getModelFile(context: Context, filename: String): File =
+            File(context.filesDir, filename)
 
-        fun getTempFile(context: Context): File =
-            File(context.filesDir, TEMP_FILENAME)
+        fun getTempFile(context: Context, filename: String): File =
+            File(context.filesDir, "$filename.tmp")
 
-        fun isModelDownloaded(context: Context): Boolean =
-            getModelFile(context).exists() && getModelFile(context).length() > 1_000_000L && !getTempFile(context).exists()
+        fun isModelDownloaded(context: Context, filename: String): Boolean =
+            getModelFile(context, filename).exists() && getModelFile(context, filename).length() > 1_000_000L && !getTempFile(context, filename).exists()
     }
 
     override fun onCreate() {
@@ -69,31 +67,29 @@ class ModelDownloadService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            "START_DOWNLOAD" -> startDownload()
             "CANCEL_DOWNLOAD" -> cancelDownload()
         }
         return START_NOT_STICKY
     }
 
-    fun startDownload() {
+    fun startDownload(model: JsonModel) {
         if (_progress.value.isDownloading) return
         downloadJob = serviceScope.launch {
-            _progress.value = DownloadProgress(isDownloading = true)
-            startForeground(NOTIFICATION_ID, buildNotification(0, 0))
+            _progress.value = DownloadProgress(isDownloading = true, modelId = model.id)
+            startForeground(NOTIFICATION_ID, buildNotification(0, 0, model.name))
 
             try {
-                val destFile = getTempFile(this@ModelDownloadService)
-                val finalFile = getModelFile(this@ModelDownloadService)
+                val destFile = getTempFile(this@ModelDownloadService, model.filename)
+                val finalFile = getModelFile(this@ModelDownloadService, model.filename)
                 
-                // If it was already finished and somehow we started again, just finish
                 if (finalFile.exists() && finalFile.length() > 1_000_000L && !destFile.exists()) {
-                     _progress.value = DownloadProgress(isComplete = true)
+                     _progress.value = DownloadProgress(isComplete = true, modelId = model.id)
                      return@launch
                 }
 
                 val resumeBytes = if (destFile.exists()) destFile.length() else 0L
 
-                val requestBuilder = Request.Builder().url(MODEL_URL)
+                val requestBuilder = Request.Builder().url(model.downloadUrl)
                 if (resumeBytes > 0) {
                     requestBuilder.header("Range", "bytes=$resumeBytes-")
                 }
@@ -137,9 +133,10 @@ class ModelDownloadService : Service() {
                                     downloadedBytes = downloadedBytes,
                                     totalBytes = totalBytes,
                                     speedBps = speedBps,
-                                    estimatedSecondsRemaining = remaining
+                                    estimatedSecondsRemaining = remaining,
+                                    modelId = model.id
                                 )
-                                updateNotification(downloadedBytes, totalBytes)
+                                updateNotification(downloadedBytes, totalBytes, model.name)
                                 lastSpeedCheck = now
                                 bytesAtLastCheck = downloadedBytes
                             }
@@ -148,21 +145,18 @@ class ModelDownloadService : Service() {
                 }
 
                 if (isActive) {
-                    // Give the file some "air to cool-down" and ensure OS flushes it properly
-                    delay(3000) 
-                    
+                    delay(1000) 
                     if (destFile.exists()) {
                         if (finalFile.exists()) finalFile.delete()
                         if (!destFile.renameTo(finalFile)) {
                             throw Exception("Failed to finalize model file")
                         }
                     }
-                    
-                    _progress.value = DownloadProgress(isComplete = true, downloadedBytes = totalBytes, totalBytes = totalBytes)
+                    _progress.value = DownloadProgress(isComplete = true, downloadedBytes = totalBytes, totalBytes = totalBytes, modelId = model.id)
                 }
             } catch (e: Exception) {
                 if (e !is CancellationException) {
-                    _progress.value = DownloadProgress(error = e.message ?: "Download failed")
+                    _progress.value = DownloadProgress(error = e.message ?: "Download failed", modelId = model.id)
                 }
             } finally {
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -174,15 +168,14 @@ class ModelDownloadService : Service() {
     fun cancelDownload() {
         downloadCall?.cancel()
         downloadJob?.cancel()
-        getTempFile(this).delete()
         _progress.value = DownloadProgress()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    fun deleteModel() {
-        getModelFile(this).delete()
-        getTempFile(this).delete()
+    fun deleteModel(model: JsonModel) {
+        getModelFile(this, model.filename).delete()
+        getTempFile(this, model.filename).delete()
         _progress.value = DownloadProgress()
     }
 
@@ -196,10 +189,10 @@ class ModelDownloadService : Service() {
         }
     }
 
-    private fun buildNotification(downloaded: Long, total: Long): Notification {
+    private fun buildNotification(downloaded: Long, total: Long, modelName: String): Notification {
         val progress = if (total > 0) ((downloaded.toDouble() / total) * 100).toInt() else 0
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Downloading AI Model")
+            .setContentTitle("Downloading $modelName")
             .setContentText("${formatBytes(downloaded)} / ${formatBytes(total)}")
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setProgress(100, progress, total == 0L)
@@ -207,9 +200,9 @@ class ModelDownloadService : Service() {
             .build()
     }
 
-    private fun updateNotification(downloaded: Long, total: Long) {
+    private fun updateNotification(downloaded: Long, total: Long, modelName: String) {
         val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIFICATION_ID, buildNotification(downloaded, total))
+        manager.notify(NOTIFICATION_ID, buildNotification(downloaded, total, modelName))
     }
 
     private fun formatBytes(bytes: Long): String = when {

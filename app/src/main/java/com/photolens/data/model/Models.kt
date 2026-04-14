@@ -48,7 +48,8 @@ data class AppSettings(
     val temperature: Float = 0.8f,
     val topP: Float = 0.95f,
     val topK: Int = 10,
-    val hasRequestedPermissions: Boolean = false
+    val hasRequestedPermissions: Boolean = false,
+    val currentModelId: String = "gemma-4-e2b"
 )
 
 enum class ModelDownloadStatus {
@@ -58,14 +59,28 @@ enum class ModelDownloadStatus {
     ERROR
 }
 
-data class ModelInfo(
-    val name: String = "Gemma 4 E2B IT",
-    val version: String = "gemma-4-E2B-it.litertlm",
-    val sizeBytes: Long = 2_771_169_280L, // ~2.58 GB
-    val url: String = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
-    val description: String = "Gemma 4 multimodal model optimised for on-device inference. Supports image understanding for photo descriptions.",
+data class JsonModel(
+    val id: String,
+    val name: String,
+    val version: String,
+    val size: String,
+    val downloadUrl: String,
+    val baseUrl: String,
+    val description: String,
+    val visionSupport: Boolean,
+    val toolCall: Boolean,
+    val memoryMinRequired: Int, // MB
+    val memoryRecommended: Int, // MB
+    val preferredBackend: String,
+    val filename: String,
+    val adapter: String
+)
+
+data class ModelStatus(
+    val model: JsonModel,
     val downloadStatus: ModelDownloadStatus = ModelDownloadStatus.NOT_DOWNLOADED,
     val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
     val downloadSpeedBps: Long = 0L,
     val estimatedSecondsRemaining: Long = 0L,
     val errorMessage: String? = null

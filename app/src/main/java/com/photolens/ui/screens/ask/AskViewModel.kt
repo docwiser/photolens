@@ -96,19 +96,9 @@ class AskViewModel @Inject constructor(
             }
 
             var fullResponse = ""
-            
-            // Handle HEIC/HEIF conversion for Ask screen
-            val isHeic = photoUri.lastPathSegment?.lowercase()?.let { 
-                it.endsWith(".heic") || it.endsWith(".heif") 
-            } ?: false
-            
-            val processedUri = if (isHeic) {
-                photoRepository.convertToJpeg(photoUri, photoUri.toString().hashCode().toLong()) ?: photoUri
-            } else {
-                photoUri
-            }
+            val photoId = photoUri.toString().hashCode().toLong()
 
-            photoRepository.askQuestion(processedUri, prompt)
+            photoRepository.askQuestion(photoId, photoUri, prompt)
                 .catch { e ->
                     _uiState.update { state ->
                         val updatedMessages = state.messages.dropLast(1) + 

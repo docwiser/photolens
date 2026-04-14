@@ -70,7 +70,10 @@ fun PhotoLensNavGraph(
         }
 
         composable(Screen.ModelConfig.route) {
-            ModelConfigScreen(onBack = { navController.popBackStack() })
+            ModelConfigScreen(
+                onBack = { navController.popBackStack() },
+                onNavigate = { route -> navController.navigate(route) }
+            )
         }
 
         composable(Screen.About.route) {

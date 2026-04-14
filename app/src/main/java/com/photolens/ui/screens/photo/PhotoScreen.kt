@@ -42,6 +42,7 @@ fun PhotoScreen(
     val context = LocalContext.current
     var showMoreMenu by remember { mutableStateOf(false) }
     var showDetailsSheet by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
 
     val photo = uiState.photo
 
@@ -152,7 +153,29 @@ fun PhotoScreen(
                     onDismiss = { showMoreMenu = false },
                     onDetails = { showMoreMenu = false; showDetailsSheet = true },
                     onAsk = { showMoreMenu = false; onAsk(photo.uri.toString()) },
-                    onRecogniseText = { showMoreMenu = false; viewModel.recognizeText() }
+                    onRecogniseText = { showMoreMenu = false; viewModel.recognizeText() },
+                    onDelete = { showMoreMenu = false; showDeleteConfirm = true }
+                )
+            }
+
+            if (showDeleteConfirm) {
+                AlertDialog(
+                    onDismissRequest = { showDeleteConfirm = false },
+                    title = { Text("Delete Photo?") },
+                    text = { Text("Are you sure you want to delete this photo from your device?") },
+                    confirmButton = {
+                        TextButton(
+                            onClick = {
+                                viewModel.deletePhoto {
+                                    showDeleteConfirm = false
+                                    onBack()
+                                }
+                            }
+                        ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") }
+                    }
                 )
             }
 
@@ -581,7 +604,8 @@ private fun PhotoMoreMenu(
     onDismiss: () -> Unit,
     onDetails: () -> Unit,
     onAsk: () -> Unit,
-    onRecogniseText: () -> Unit
+    onRecogniseText: () -> Unit,
+    onDelete: () -> Unit
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
         Column(Modifier.padding(bottom = 32.dp)) {
@@ -590,8 +614,14 @@ private fun PhotoMoreMenu(
             MoreItem(Icons.Default.TextFields, "Recognise Text") { onRecogniseText() }
             MoreItem(Icons.Default.AddPhotoAlternate, "Add to Album") { onDismiss() }
             MoreItem(Icons.Default.Info, "Details") { onDetails() }
-            MoreItem(Icons.Default.Flip, "Flip") { onDismiss() }
-            MoreItem(Icons.Default.Delete, "Delete") { onDismiss() }
+            
+            HorizontalDivider(Modifier.padding(vertical = 8.dp), thickness = 0.5.dp)
+            
+            ListItem(
+                headlineContent = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                leadingContent = { Icon(Icons.Default.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+                modifier = Modifier.clickable { onDelete() }
+            )
         }
     }
 }

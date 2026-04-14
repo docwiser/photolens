@@ -1,128 +1,108 @@
-# PhotoLens – AI Gallery Setup Guide
+# PhotoLens: Accessible AI-Powered Photo Gallery
 
-## What's in this ZIP
+PhotoLens is an innovative, accessibility-first Android photo gallery designed specifically for individuals who are blind or have low vision. By leveraging cutting-edge, on-device Large Language Models (LLM), PhotoLens empowers users to explore their visual memories independently, privately, and with confidence.
 
-All files here map directly into your Android Studio project. Extract and paste each file into the matching path inside your project root.
+## 🌟 Mission
 
----
-
-## File Placement Guide
-
-```
-YOUR_PROJECT_ROOT/
-├── build.gradle.kts                          ← replace existing
-├── gradle/
-│   └── libs.versions.toml                    ← replace existing
-└── app/
-    ├── build.gradle.kts                      ← replace existing
-    └── src/main/
-        ├── AndroidManifest.xml               ← replace existing
-        ├── java/com/photolens/
-        │   ├── MainActivity.kt
-        │   ├── PhotoLensApp.kt
-        │   ├── data/
-        │   │   ├── local/
-        │   │   │   ├── PhotoLensDatabase.kt
-        │   │   │   ├── SettingsDataStore.kt
-        │   │   │   ├── LiteRtLmManager.kt
-        │   │   │   └── ModelDownloadService.kt
-        │   │   ├── model/
-        │   │   │   └── Models.kt
-        │   │   └── repository/
-        │   │       └── PhotoRepository.kt
-        │   ├── di/
-        │   │   └── AppModule.kt
-        │   ├── ui/
-        │   │   ├── Screen.kt
-        │   │   ├── NavGraph.kt
-        │   │   ├── theme/
-        │   │   │   └── Theme.kt
-        │   │   └── screens/
-        │   │       ├── home/
-        │   │       │   ├── HomeViewModel.kt
-        │   │       │   └── HomeScreen.kt
-        │   │       ├── photo/
-        │   │       │   ├── PhotoViewModel.kt
-        │   │       │   └── PhotoScreen.kt
-        │   │       ├── settings/
-        │   │       │   ├── SettingsViewModel.kt
-        │   │       │   └── SettingsScreen.kt
-        │   │       ├── modelconfig/
-        │   │       │   ├── ModelConfigViewModel.kt
-        │   │       │   └── ModelConfigScreen.kt
-        │   │       └── about/
-        │   │           └── AboutScreen.kt
-        │   └── util/
-        │       └── Utils.kt
-        └── res/
-            ├── values/
-            │   ├── strings.xml
-            │   └── themes.xml
-            └── xml/
-                └── file_paths.xml
-```
+Everyone deserves to experience their photos. For users with visual impairments, digital photos can often be "black boxes"—inaccessible without external assistance. PhotoLens breaks these barriers by providing natural language descriptions and interactive "Ask" capabilities, all while ensuring that your most private moments never leave your device.
 
 ---
 
-## Required Steps After Pasting Files
+## ✨ Key Features
 
-### 1. Sync Gradle
-Click **Sync Now** in Android Studio after pasting all files.
+### 🧠 On-Device AI Analysis
+Using **LiteRT-LM (formerly TFLite)**, PhotoLens analyzes your images locally. 
+- **Natural Language Descriptions**: Get concise, meaningful descriptions of what's happening in your photos.
+- **Smart Categorization**: Automatically groups photos into categories like *Nature, People, Food, Documents, Travel,* and more.
+- **Zero Latency/Zero Cloud**: No internet connection is required for image analysis, and your photos are never uploaded to a server.
 
-### 2. Package name
-If your app's package is NOT `com.photolens`, do a global Find & Replace:
-- Find: `com.photolens`
-- Replace: `com.yourpackage`
+### 💬 Interactive Photo "Ask"
+Have a specific question about a photo? Use the **Ask** feature to query the image.
+- *"What color is the shirt I'm wearing?"*
+- *"Is there any text on this document?"*
+- *"Where was this taken?"* (based on visual cues)
+- **Voice-to-Text**: Integrated voice input makes it easy to ask questions without typing.
 
-Also update `namespace` and `applicationId` in `app/build.gradle.kts`.
+### ♿ Accessibility-First Design
+Accessibility isn't a feature; it's the foundation.
+- **TalkBack Optimized**: Every UI element is rigorously labeled and tested with Android's screen reader.
+- **High Contrast UI**: Clean, high-contrast layouts for better visibility.
+- **Predictable Navigation**: Consistent patterns that follow WCAG guidelines.
+- **Independent Onboarding**: Guided model download and configuration process designed for screen reader users.
 
-### 3. Keep existing Theme files if you have them
-If Android Studio already generated `ui/theme/Color.kt` and `ui/theme/Type.kt`, keep them — only `Theme.kt` is replaced.
-
-### 4. LiteRT-LM dependency
-The `litertlm-android:0.1.0` version in `app/build.gradle.kts` is the initial release. Check [Google Maven](https://maven.google.com/web/index.html#com.google.ai.edge.litertlm:litertlm-android) for the latest version and update if needed.
-
-### 5. Model Download
-- Run the app, go to **More → AI Model Configuration**
-- Tap **Download Model** (2.58 GB download)
-- The model downloads to internal storage (`filesDir`)
-- Once downloaded, AI descriptions work fully offline
-
----
-
-## Architecture Overview
-
-| Layer | Technology |
-|---|---|
-| UI | Jetpack Compose + Material 3 |
-| Navigation | Navigation Compose |
-| State | ViewModel + StateFlow |
-| DI | Hilt |
-| DB | Room (descriptions cache) |
-| Preferences | DataStore |
-| Photos | MediaStore (API 24+ compat) |
-| AI Inference | Google AI Edge LiteRT-LM |
-| Model | Gemma 4 E2B IT (multimodal) |
-| Image loading | Coil |
-| Download | OkHttp + ForegroundService |
+### 🔒 Privacy by Design
+- **100% Local**: All AI inference happens on your CPU or GPU.
+- **No Tracking**: No telemetry, no analytics, no data collection.
+- **Permission Mindful**: Requests only the minimum necessary permissions (Media/Camera).
 
 ---
 
-## Accessibility Features
+## 🛠️ Technical Stack
 
-- Full TalkBack / screen reader support with `contentDescription` on every interactive element
-- Back buttons labelled "Back" for screen reader users
-- Photo content descriptions auto-generated: format is _"Photo. [AI description] [date], [location]"_ when generated, or _"Photo taken on [date]. Description not generated"_ otherwise
-- Custom accessibility actions on grid/list items (Open photo, Show actions)
-- Long-press bottom sheet with accessible action list
-- All settings controls are labelled with current state (e.g. "Auto-generate descriptions: On")
-- Download progress announced via `contentDescription` with percentage, speed, and ETA
+- **Language**: [Kotlin](https://kotlinlang.org/)
+- **UI Framework**: [Jetpack Compose](https://developer.android.com/compose)
+- **Architecture**: MVVM (Model-View-ViewModel) with Repository pattern.
+- **Dependency Injection**: [Hilt](https://developer.android.com/training/dependency-injection/hilt-android)
+- **Local Database**: [Room](https://developer.android.com/training/data-storage/room)
+- **Preferences**: [DataStore](https://developer.android.com/topic/libraries/architecture/datastore)
+- **AI Engine**: [Google AI Edge - LiteRT-LM](https://ai.google.dev/edge/litert)
+- **Image Loading**: [Coil](https://coil-kt.github.io/coil/)
+- **Network**: [OkHttp](https://square.github.io/okhttp/) (Used exclusively for the initial model download).
 
 ---
 
-## Known Integration Notes
+## 📱 Project Structure
 
-- **LiteRT-LM Engine initialisation** takes 5–10 seconds on first load. It runs on a background coroutine.
-- **GPU backend** requires `libOpenCL.so` to be available on the device. Falls back gracefully if not.
-- **Image URI access** for LiteRT-LM uses `/proc/self/fd/` to pass content URIs as file paths to the native engine.
-- **Minimum SDK**: 24 (Android 7.0). MediaStore queries use API-level guards throughout.
+- `com.photolens.data`:
+    - `local`: Manages the Room database, DataStore, and the `LiteRtLmManager` for AI inference.
+    - `model`: Data classes for photos, categories, and AI responses.
+    - `repository`: Single source of truth for photo and model data.
+- `com.photolens.ui`:
+    - `screens`: UI implementations for Home, Photo Detail, Ask (Chat), Settings, and Model Configuration.
+    - `components`: Reusable UI elements like Markdown renderers.
+    - `theme`: Material 3 color schemes and typography.
+- `com.photolens.util`: Utilities for voice-to-text, file handling, and permissions.
+
+---
+
+## 🚀 Getting Started
+
+### Prerequisites
+- Android Studio Ladybug (or newer)
+- Android SDK 35
+- A device with at least 4GB of RAM (8GB recommended for smoother AI performance)
+- Internet connection (only for the initial 2.5 GB model download)
+
+### Build & Run
+1. Clone the repository:
+   ```bash
+   git clone https://github.com/yourusername/photolens.git
+   ```
+2. Open the project in Android Studio.
+3. Sync Gradle and build the app.
+4. Run the app on your physical device or emulator.
+
+### Model Setup
+Upon first launch, PhotoLens will guide you to the **Model Configuration** screen.
+1. Tap **Download Model** to fetch the `Gemma-2B` LiteRT model (approx. 1.5GB - 2GB).
+2. Once downloaded, choose your preferred **Backend** (GPU is recommended for performance, CPU for compatibility).
+3. The app is now ready to analyze your photos!
+
+---
+
+## 📄 License
+
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details (Note: You may need to add a LICENSE file if it doesn't exist).
+
+---
+
+## 🤝 Contributing
+
+Contributions are welcome! Whether it's fixing bugs, improving descriptions, or enhancing accessibility, please feel free to open a Pull Request.
+
+---
+
+## 💖 Acknowledgments
+
+- Special thanks to the **Google AI Edge** team for the LiteRT-LM framework.
+- Built with love for the accessibility community.

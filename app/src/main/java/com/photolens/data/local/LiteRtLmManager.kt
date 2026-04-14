@@ -4,21 +4,23 @@ import android.content.Context
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import com.google.ai.edge.litertlm.*
+import com.photolens.data.local.adapters.*
 import com.photolens.data.model.Backend as AppBackend
-import com.photolens.R
+import com.photolens.data.model.JsonModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 import javax.inject.Singleton
-import java.io.InputStreamReader
 
 @Singleton
 class LiteRtLmManager @Inject constructor(
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    private val settingsDataStore: SettingsDataStore
 ) {
     private var engine: Engine? = null
     private val initMutex = Mutex()
@@ -38,39 +40,50 @@ class LiteRtLmManager @Inject constructor(
         }
     }
 
-    private fun getSystemInstruction(): String {
-        return try {
-            context.resources.openRawResource(R.raw.system_instruction).use { input ->
-                InputStreamReader(input).readText()
-            }
-        } catch (e: Exception) {
-            "You are a visual assistant. Analyze images and use the analyze_photo tool with 'description' and 'categories'."
+    private fun getAdapter(model: JsonModel): ModelAdapter {
+        return when (model.adapter.lowercase()) {
+            "fastvlm" -> FastVlmAdapter()
+            else -> GemmaAdapter()
         }
     }
 
-    suspend fun initialize(backend: AppBackend, temperature: Float, topP: Float, topK: Int) {
+    suspend fun initialize(settings: com.photolens.data.model.AppSettings) {
         if (isInitialized) return
         
         initMutex.withLock {
             if (isInitialized) return@withLock
-            if (!ModelDownloadService.isModelDownloaded(context)) {
+            val models = com.photolens.util.loadModels(context)
+            val currentModel = models.find { it.id == settings.currentModelId } ?: models.first()
+
+            if (!ModelDownloadService.isModelDownloaded(context, currentModel.filename)) {
                 throw IllegalStateException("Model file not found or incomplete")
             }
-            val modelFile = ModelDownloadService.getModelFile(context)
+            val modelFile = ModelDownloadService.getModelFile(context, currentModel.filename)
 
             try {
                 withContext(Dispatchers.IO) {
-                    val engineBackend = when (backend) {
-                        AppBackend.GPU -> Backend.GPU()
-                        AppBackend.CPU -> Backend.CPU()
+                    val preferredBackend = currentModel.preferredBackend.lowercase()
+                    val engineBackend = if (preferredBackend == "cpu") {
+                        Backend.CPU()
+                    } else {
+                        when (settings.aiBackend) {
+                            AppBackend.GPU -> Backend.GPU()
+                            AppBackend.CPU -> Backend.CPU()
+                        }
                     }
+                    val visionBackend = if (currentModel.visionSupport) {
+                        if (preferredBackend == "cpu") Backend.CPU() else Backend.GPU()
+                    } else null
+
                     val engineConfig = EngineConfig(
                         modelPath = modelFile.absolutePath,
                         backend = engineBackend,
-                        visionBackend = Backend.GPU(),
+                        visionBackend = visionBackend ?: engineBackend,
                         cacheDir = context.cacheDir.path
                     )
-                    engine = Engine(engineConfig).also { it.initialize() }
+                    val newEngine = Engine(engineConfig)
+                    newEngine.initialize()
+                    engine = newEngine
                     isInitialized = true
                 }
             } catch (e: Exception) {
@@ -91,23 +104,25 @@ class LiteRtLmManager @Inject constructor(
 
     suspend fun analyzePhoto(
         photoUri: Uri,
+        model: JsonModel,
         temperature: Float,
         topP: Float,
         topK: Int
     ): String {
         ensureReady()
         val eng = engine ?: throw IllegalStateException("Engine is null")
+        val adapter = getAdapter(model)
 
         val samplerConfig = SamplerConfig(
             topK = topK, 
             topP = topP.toDouble(), 
             temperature = temperature.toDouble()
         )
-        val conversationConfig = ConversationConfig(
-            systemInstruction = Contents.of(getSystemInstruction()),
+        
+        val conversationConfig = adapter.createConversationConfig(
             samplerConfig = samplerConfig,
-            tools = listOf(tool(PhotoAnalysisToolSet())),
-            automaticToolCalling = false
+            systemInstruction = adapter.getSystemInstruction(),
+            tools = if (model.toolCall) listOf(tool(PhotoAnalysisToolSet())) else null
         )
 
         return conversationMutex.withLock {
@@ -115,53 +130,25 @@ class LiteRtLmManager @Inject constructor(
                 eng.createConversation(conversationConfig).use { conversation ->
                     var pfd: ParcelFileDescriptor? = null
                     try {
-                        val contents = if (photoUri.scheme == "file") {
-                            val realPath = photoUri.path ?: throw IllegalArgumentException("Invalid path")
-                            Contents.of(
-                                Content.ImageFile(realPath),
-                                Content.Text("Analyze this photo and provide a description and categories using the analyze_photo tool. You MUST include both fields.")
-                            )
+                        val basePrompt = if (model.toolCall) {
+                            "Analyze this photo and provide a description and categories using the analyze_photo tool. You MUST include both fields."
+                        } else {
+                            "Analyze this photo and provide a concise description (under 3 sentences)."
+                        }
+                        
+                        val imagePath = if (photoUri.scheme == "file") {
+                            photoUri.path ?: throw IllegalArgumentException("Invalid path")
                         } else {
                             pfd = context.contentResolver.openFileDescriptor(photoUri, "r")
                                 ?: throw IllegalArgumentException("Cannot open $photoUri")
-                            val realPath = "/proc/self/fd/${pfd.fd}"
-                            Contents.of(
-                                Content.ImageFile(realPath),
-                                Content.Text("Analyze this photo and provide a description and categories using the analyze_photo tool. You MUST include both fields.")
-                            )
+                            "/proc/self/fd/${pfd.fd}"
                         }
+
+                        val contentList = adapter.buildAnalysisContent(imagePath, basePrompt)
+                        val contents = Contents.of(*contentList.toTypedArray())
                         
                         val response = conversation.sendMessage(contents)
-                        val toolCalls = response.toolCalls
-                        val modelText = response.toString().trim()
-                        
-                        if (toolCalls.isNotEmpty()) {
-                            val args = toolCalls[0].arguments
-                            val resultMap = mutableMapOf<String, Any?>()
-                            
-                            if (args is Map<*, *>) {
-                                args.forEach { (k, v) -> resultMap[k.toString()] = v }
-                            }
-                            
-                            // If description is missing in tool but present in model text, merge it
-                            if (!resultMap.containsKey("description") && modelText.isNotBlank() && !modelText.startsWith("{")) {
-                                resultMap["description"] = modelText
-                            }
-                            
-                            // Ensure categories exists
-                            if (!resultMap.containsKey("categories")) {
-                                resultMap["categories"] = listOf("Other")
-                            }
-                            
-                            org.json.JSONObject(resultMap as Map<String, *>).toString()
-                        } else {
-                            // Fallback if no tool call
-                            if (modelText.startsWith("{") && modelText.endsWith("}")) {
-                                modelText
-                            } else {
-                                """{"description": "$modelText", "categories": ["Other"]}"""
-                            }
-                        }
+                        adapter.processResponse(response.toString().trim(), response.toolCalls)
                     } finally {
                         pfd?.close()
                     }
@@ -179,36 +166,38 @@ class LiteRtLmManager @Inject constructor(
     ): Flow<String> = flow {
         ensureReady()
         val eng = engine ?: throw IllegalStateException("Engine is null")
+        
+        val settings = settingsDataStore.settings.first()
+        val models = com.photolens.util.loadModels(context)
+        val currentModel = models.find { it.id == settings.currentModelId } ?: models.first()
+        val adapter = getAdapter(currentModel)
 
         val samplerConfig = SamplerConfig(
             topK = topK,
             topP = topP.toDouble(),
             temperature = temperature.toDouble()
         )
-        val conversationConfig = ConversationConfig(
-            systemInstruction = Contents.of("You are a visual assistant. Answer questions concisely and accurately."),
-            samplerConfig = samplerConfig
+        
+        val conversationConfig = adapter.createConversationConfig(
+            samplerConfig = samplerConfig,
+            systemInstruction = "You are a visual assistant. Answer questions concisely and accurately."
         )
 
         conversationMutex.withLock {
             eng.createConversation(conversationConfig).use { conversation ->
                 var pfd: ParcelFileDescriptor? = null
                 try {
-                    val contents = if (photoUri.scheme == "file") {
-                        val realPath = photoUri.path ?: throw IllegalArgumentException("Invalid path")
-                        Contents.of(
-                            Content.ImageFile(realPath),
-                            Content.Text(prompt)
-                        )
+                    val imagePath = if (photoUri.scheme == "file") {
+                        photoUri.path ?: throw IllegalArgumentException("Invalid path")
                     } else {
                         pfd = context.contentResolver.openFileDescriptor(photoUri, "r")
                             ?: throw IllegalArgumentException("Cannot open $photoUri")
-                        val realPath = "/proc/self/fd/${pfd.fd}"
-                        Contents.of(
-                            Content.ImageFile(realPath),
-                            Content.Text(prompt)
-                        )
+                        "/proc/self/fd/${pfd.fd}"
                     }
+
+                    val contentList = adapter.buildAskContent(imagePath, prompt)
+                    val contents = Contents.of(*contentList.toTypedArray())
+                    
                     conversation.sendMessageAsync(contents).collect { message ->
                         emit(message.toString())
                     }
@@ -221,9 +210,11 @@ class LiteRtLmManager @Inject constructor(
 
     fun isReady() = isInitialized
 
-    fun shutdown() {
-        engine?.close()
-        engine = null
-        isInitialized = false
+    suspend fun shutdown() {
+        initMutex.withLock {
+            engine?.close()
+            engine = null
+            isInitialized = false
+        }
     }
 }

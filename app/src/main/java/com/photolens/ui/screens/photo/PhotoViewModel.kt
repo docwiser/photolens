@@ -114,12 +114,20 @@ class PhotoViewModel @Inject constructor(
         _uiState.update { it.copy(showDetails = !it.showDetails) }
     }
 
+    fun deletePhoto(onDeleted: () -> Unit) {
+        val photo = _uiState.value.photo ?: return
+        viewModelScope.launch {
+            photoRepository.deletePhotos(listOf(photo.id))
+            onDeleted()
+        }
+    }
+
     fun recognizeText() {
         val photo = _uiState.value.photo ?: return
         viewModelScope.launch {
             _uiState.update { it.copy(isOcrLoading = true, ocrText = null) }
             var fullText = ""
-            photoRepository.askQuestion(photo.uri, "Detect and return all text written in this image (OCR). If no text is found, say 'No text detected'.")
+            photoRepository.askQuestion(photo.id, photo.uri, "Detect and return all text written in this image (OCR). If no text is found, say 'No text detected'.")
                 .catch { e ->
                     _uiState.update { it.copy(isOcrLoading = false, ocrText = "Error: ${e.localizedMessage}") }
                 }

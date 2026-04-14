@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import com.photolens.data.model.AppSettings
 import com.photolens.data.model.Backend
 import com.photolens.data.model.ViewMode
@@ -14,7 +15,13 @@ import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
 
-val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "photolens_settings")
+val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "photolens_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler {
+        it.printStackTrace()
+        emptyPreferences()
+    }
+)
 
 @Singleton
 class SettingsDataStore @Inject constructor(
@@ -30,6 +37,7 @@ class SettingsDataStore @Inject constructor(
         val TOP_P = floatPreferencesKey("top_p")
         val TOP_K = intPreferencesKey("top_k")
         val PERMISSION_REQUESTED = booleanPreferencesKey("permission_requested")
+        val CURRENT_MODEL_ID = stringPreferencesKey("current_model_id")
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data
@@ -44,7 +52,8 @@ class SettingsDataStore @Inject constructor(
                 temperature = prefs[Keys.TEMPERATURE] ?: 0.8f,
                 topP = prefs[Keys.TOP_P] ?: 0.95f,
                 topK = prefs[Keys.TOP_K] ?: 10,
-                hasRequestedPermissions = prefs[Keys.PERMISSION_REQUESTED] ?: false
+                hasRequestedPermissions = prefs[Keys.PERMISSION_REQUESTED] ?: false,
+                currentModelId = prefs[Keys.CURRENT_MODEL_ID] ?: "gemma-4-e2b"
             )
         }
 
@@ -59,6 +68,7 @@ class SettingsDataStore @Inject constructor(
             prefs[Keys.TOP_P] = settings.topP
             prefs[Keys.TOP_K] = settings.topK
             prefs[Keys.PERMISSION_REQUESTED] = settings.hasRequestedPermissions
+            prefs[Keys.CURRENT_MODEL_ID] = settings.currentModelId
         }
     }
 

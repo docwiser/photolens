@@ -1,10 +1,13 @@
 package com.photolens.util
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import com.photolens.data.model.DescriptionState
+import com.photolens.data.model.JsonModel
 import com.photolens.data.model.Photo
+import org.json.JSONArray
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -96,4 +99,39 @@ fun shareText(context: Context, text: String) {
         putExtra(Intent.EXTRA_TEXT, text)
     }
     context.startActivity(Intent.createChooser(intent, "Share description"))
+}
+
+fun loadModels(context: Context): List<JsonModel> {
+    val jsonString = context.assets.open("models.json").bufferedReader().use { it.readText() }
+    val jsonArray = JSONArray(jsonString)
+    val models = mutableListOf<JsonModel>()
+    for (i in 0 until jsonArray.length()) {
+        val obj = jsonArray.getJSONObject(i)
+        models.add(
+            JsonModel(
+                id = obj.getString("id"),
+                name = obj.getString("name"),
+                version = obj.getString("version"),
+                size = obj.getString("size"),
+                downloadUrl = obj.getString("downloadUrl"),
+                baseUrl = obj.getString("baseUrl"),
+                description = obj.getString("description"),
+                visionSupport = obj.getBoolean("visionSupport"),
+                toolCall = obj.getBoolean("toolCall"),
+                memoryMinRequired = obj.getInt("memoryMinRequired"),
+                memoryRecommended = obj.getInt("memoryRecommended"),
+                preferredBackend = obj.getString("preferredBackend"),
+                filename = obj.getString("filename"),
+                adapter = obj.optString("adapter", "gemma")
+            )
+        )
+    }
+    return models
+}
+
+fun getSystemRam(context: Context): Int {
+    val actManager = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+    val memInfo = ActivityManager.MemoryInfo()
+    actManager.getMemoryInfo(memInfo)
+    return (memInfo.totalMem / (1024 * 1024)).toInt() // MB
 }

@@ -210,7 +210,7 @@ class HomeViewModel @Inject constructor(
         viewModelScope.launch {
             _uiState.update { it.copy(isOcrLoading = true, ocrText = null, ocrPhoto = photo) }
             var fullText = ""
-            photoRepository.askQuestion(photo.uri, "Detect and return all text written in this image (OCR). If no text is found, say 'No text detected'.")
+            photoRepository.askQuestion(photo.id, photo.uri, "Detect and return all text written in this image (OCR). If no text is found, say 'No text detected'.")
                 .catch { e ->
                     _uiState.update { it.copy(isOcrLoading = false, ocrText = "Error: ${e.localizedMessage}") }
                 }
@@ -228,5 +228,22 @@ class HomeViewModel @Inject constructor(
 
     fun clearOcr() {
         _uiState.update { it.copy(ocrText = null, isOcrLoading = false, ocrPhoto = null) }
+    }
+
+    fun toggleFavorite(photoId: Long, isFavorite: Boolean) {
+        viewModelScope.launch {
+            photoRepository.toggleFavorite(photoId, isFavorite)
+        }
+    }
+
+    fun deletePhoto(id: Long) {
+        viewModelScope.launch {
+            photoRepository.deletePhotos(listOf(id))
+            _uiState.update { state ->
+                val newPhotos = state.photos.filter { it.id != id }
+                state.copy(photos = newPhotos)
+            }
+            updateFilteredPhotos()
+        }
     }
 }

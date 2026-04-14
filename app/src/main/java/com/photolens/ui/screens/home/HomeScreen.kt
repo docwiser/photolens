@@ -26,8 +26,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.CollectionInfo
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.collectionInfo
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
@@ -59,10 +65,12 @@ fun HomeScreen(
     var actionPhoto by remember { mutableStateOf<Photo?>(null) }
     var showNewPhotoSheet by remember { mutableStateOf(false) }
     var showModelDownloadDialog by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
 
     // Check model download on start
     LaunchedEffect(Unit) {
-        if (!ModelDownloadService.isModelDownloaded(context)) {
+        val models = loadModels(context)
+        if (!models.any { ModelDownloadService.isModelDownloaded(context, it.filename) }) {
             showModelDownloadDialog = true
         }
     }
@@ -152,7 +160,8 @@ fun HomeScreen(
                                 else onPhotoClick(id)
                             },
                             onPhotoLongClick = { photo ->
-                                viewModel.togglePhotoSelection(photo.id)
+                                if (uiState.isSelectionMode) viewModel.togglePhotoSelection(photo.id)
+                                else actionPhoto = photo
                             },
                             onVisibleChanged = viewModel::onVisiblePhotosChanged
                         )
@@ -205,7 +214,7 @@ fun HomeScreen(
         AlertDialog(
             onDismissRequest = { showModelDownloadDialog = false },
             title = { Text("Model not downloaded") },
-            text = { Text("The offline AI Model isn't downloaded on your device. Without it, you'll be able to browse photos like a normal gallery. For offline image description and question-answering, the model needs to be downloaded (2.58GB). Would you want to download the model now?") },
+            text = { Text("An offline AI Model isn't downloaded on your device. Without it, you'll be able to browse photos like a normal gallery. For offline image description and question-answering, a model needs to be downloaded. Would you want to download a model now?") },
             confirmButton = {
                 Button(onClick = {
                     showModelDownloadDialog = false
@@ -234,7 +243,30 @@ fun HomeScreen(
                 actionPhoto = null
                 viewModel.recognizeText(photo)
             },
+            onDelete = {
+                showDeleteConfirm = true
+            },
             context = context
+        )
+    }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text("Delete Photo?") },
+            text = { Text("Are you sure you want to delete this photo from your device?") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        actionPhoto?.let { viewModel.deletePhoto(it.id) }
+                        showDeleteConfirm = false
+                        actionPhoto = null
+                    }
+                ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") }
+            }
         )
     }
 
@@ -478,7 +510,8 @@ private fun PhotosContent(
                         isSelected = selectedPhotoIds.contains(photo.id),
                         isSelectionMode = isSelectionMode,
                         onClick = { onPhotoClick(photo.id) },
-                        onLongClick = { onPhotoLongClick(photo) }
+                        onLongClick = { onPhotoLongClick(photo) },
+                        onShowActions = { onPhotoLongClick(photo) }
                     )
                 }
             }
@@ -513,7 +546,8 @@ private fun PhotosContent(
                         isSelected = selectedPhotoIds.contains(photo.id),
                         isSelectionMode = isSelectionMode,
                         onClick = { onPhotoClick(photo.id) },
-                        onLongClick = { onPhotoLongClick(photo) }
+                        onLongClick = { onPhotoLongClick(photo) },
+                        onShowActions = { onPhotoLongClick(photo) }
                     )
                 }
             }
@@ -547,7 +581,8 @@ private fun GridPhotoItem(
     isSelected: Boolean,
     isSelectionMode: Boolean,
     onClick: () -> Unit,
-    onLongClick: () -> Unit
+    onLongClick: () -> Unit,
+    onShowActions: () -> Unit
 ) {
     val contentDesc = if (showDescription) buildPhotoContentDescription(photo)
     else "Photo taken on ${formatPhotoDate(photo.dateTaken)}"
@@ -571,6 +606,12 @@ private fun GridPhotoItem(
             .semantics(mergeDescendants = true) {
                 contentDescription = if (isSelected) "Selected, $contentDesc" else contentDesc
                 role = Role.Button
+                customActions = listOf(
+                    CustomAccessibilityAction("Actions for this photo") {
+                        onShowActions()
+                        true
+                    }
+                )
             }
     ) {
         AsyncImage(
@@ -594,6 +635,25 @@ private fun GridPhotoItem(
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.padding(4.dp)
+                )
+            }
+        }
+
+        // Action button for each photo
+        if (!isSelectionMode) {
+            IconButton(
+                onClick = onShowActions,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(32.dp)
+                    .padding(4.dp)
+                    .background(Color.Black.copy(alpha = 0.3f), CircleShape)
+            ) {
+                Icon(
+                    Icons.Default.MoreVert,
+                    contentDescription = "Actions for this photo",
+                    tint = Color.White,
+                    modifier = Modifier.size(16.dp)
                 )
             }
         }
@@ -624,7 +684,8 @@ private fun ListPhotoItem(
     isSelected: Boolean,
     isSelectionMode: Boolean,
     onClick: () -> Unit,
-    onLongClick: () -> Unit
+    onLongClick: () -> Unit,
+    onShowActions: () -> Unit
 ) {
     val contentDesc = if (showDescription) buildPhotoContentDescription(photo)
     else "Photo taken on ${formatPhotoDate(photo.dateTaken)}"
@@ -644,6 +705,12 @@ private fun ListPhotoItem(
             .semantics(mergeDescendants = true) {
                 contentDescription = if (isSelected) "Selected, $contentDesc" else contentDesc
                 role = Role.Button
+                customActions = listOf(
+                    CustomAccessibilityAction("Actions for this photo") {
+                        onShowActions()
+                        true
+                    }
+                )
             }
     ) {
         Row(Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -690,6 +757,12 @@ private fun ListPhotoItem(
                         Modifier.fillMaxWidth().padding(top = 4.dp)
                             .semantics { contentDescription = "Generating description" }
                     )
+                }
+            }
+            
+            if (!isSelectionMode) {
+                IconButton(onClick = onShowActions) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "Actions for this photo")
                 }
             }
         }
@@ -892,6 +965,7 @@ private fun MoreOptionsMenu(
     onDismiss: () -> Unit,
     onNavigate: (String) -> Unit
 ) {
+    val context = LocalContext.current
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
         Column(Modifier.padding(bottom = 32.dp)) {
             MoreMenuItem(Icons.Default.Settings, "General Settings") { onNavigate("settings") }
@@ -899,6 +973,12 @@ private fun MoreOptionsMenu(
             MoreMenuItem(Icons.Default.Help, "Help & Support") { onNavigate("help_support") }
             MoreMenuItem(Icons.Default.Info, "About PhotoLens") { onNavigate("about") }
             MoreMenuItem(Icons.Default.Share, "Share This App") {
+                val shareText = "Hey! I've just started using PhotoLens to explore my photos. It uses advanced AI to describe images and answer questions completely offline—no internet required, totally private, and free. It's a game-changer for accessibility! Check it out here: https://susantswain.com/blog/photolens"
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, shareText)
+                }
+                context.startActivity(Intent.createChooser(intent, "Share PhotoLens"))
                 onDismiss()
             }
         }
@@ -929,6 +1009,7 @@ private fun PhotoActionsSheet(
     onGenerate: () -> Unit,
     onAsk: () -> Unit,
     onRecognizeText: () -> Unit,
+    onDelete: () -> Unit,
     context: Context
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
@@ -986,6 +1067,14 @@ private fun PhotoActionsSheet(
             MoreMenuItem(Icons.Default.Info, "Details") {
                 onPhotoClick()
             }
+            
+            HorizontalDivider(Modifier.padding(vertical = 8.dp), thickness = 0.5.dp)
+            
+            ListItem(
+                headlineContent = { Text("Delete Photo", color = MaterialTheme.colorScheme.error) },
+                leadingContent = { Icon(Icons.Default.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+                modifier = Modifier.clickable { onDelete() }
+            )
         }
     }
 }

@@ -50,12 +50,7 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             try {
                 val settings = settingsDataStore.settings.first()
-                liteRtLmManager.initialize(
-                    settings.aiBackend,
-                    settings.temperature,
-                    settings.topP,
-                    settings.topK
-                )
+                liteRtLmManager.initialize(settings)
             } catch (e: Exception) {
                 // Ignore initialization errors on startup (e.g. model not downloaded yet)
                 e.printStackTrace()

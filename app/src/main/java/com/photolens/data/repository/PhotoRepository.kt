@@ -38,6 +38,11 @@ class PhotoRepository @Inject constructor(
         startWorker()
     }
 
+    private fun anyModelDownloaded(context: Context): Boolean {
+        val models = com.photolens.util.loadModels(context)
+        return models.any { ModelDownloadService.isModelDownloaded(context, it.filename) }
+    }
+
     private fun startWorker() {
         workerJob?.cancel()
         workerJob = repositoryScope.launch {
@@ -57,7 +62,7 @@ class PhotoRepository @Inject constructor(
                 val nextId = findNextPhotoToGenerate()
                 if (nextId != null) {
                     // If model is missing, wait a bit instead of failing repeatedly
-                    if (!ModelDownloadService.isModelDownloaded(context)) {
+                    if (!anyModelDownloaded(context)) {
                         delay(10000) // Wait 10s before checking again
                         continue
                     }
@@ -314,10 +319,7 @@ class PhotoRepository @Inject constructor(
         )
         try {
             // Check for HEIC/HEIF and convert to JPEG if needed
-            val isHeic = photo.mimeType.contains("heic", ignoreCase = true) || 
-                         photo.mimeType.contains("heif", ignoreCase = true) ||
-                         photo.displayName.endsWith(".heic", ignoreCase = true) ||
-                         photo.displayName.endsWith(".heif", ignoreCase = true)
+            val isHeic = isHeif(photo.uri, photo.mimeType, photo.displayName)
 
             val processedUri = if (isHeic) {
                 convertToJpeg(photo.uri, photo.id) ?: photo.uri
@@ -325,14 +327,12 @@ class PhotoRepository @Inject constructor(
                 photo.uri
             }
 
+            val models = com.photolens.util.loadModels(context)
+            val currentModel = models.find { it.id == settings.currentModelId } ?: models.first()
+
             if (!liteRtLmManager.isReady()) {
                 try {
-                    liteRtLmManager.initialize(
-                        settings.aiBackend,
-                        settings.temperature,
-                        settings.topP,
-                        settings.topK
-                    )
+                    liteRtLmManager.initialize(settings)
                 } catch (e: IllegalStateException) {
                     if (e.message?.contains("Model file not found") == true) {
                         // Skip for now, don't mark as error if it's auto-gen
@@ -351,6 +351,7 @@ class PhotoRepository @Inject constructor(
             }
             val jsonResponse = liteRtLmManager.analyzePhoto(
                 processedUri,
+                currentModel,
                 settings.temperature,
                 settings.topP,
                 settings.topK
@@ -467,18 +468,33 @@ class PhotoRepository @Inject constructor(
         dao.updateOcrText(photoId, text)
     }
 
-    fun askQuestion(photoUri: Uri, prompt: String): Flow<String> = flow {
+    private fun isHeif(uri: Uri, mimeType: String?, displayName: String?): Boolean {
+        val uriString = uri.toString().lowercase()
+        return mimeType?.contains("heic", true) == true ||
+                mimeType?.contains("heif", true) == true ||
+                displayName?.endsWith(".heic", true) == true ||
+                displayName?.endsWith(".heif", true) == true ||
+                uriString.contains("heic") ||
+                uriString.contains("heif")
+    }
+
+    fun askQuestion(photoId: Long, photoUri: Uri, prompt: String): Flow<String> = flow {
         val settings = settingsDataStore.settings.first()
+        
+        // Robust HEIF detection
+        val isHeic = isHeif(photoUri, context.contentResolver.getType(photoUri), photoUri.lastPathSegment)
+
+        val processedUri = if (isHeic) {
+            convertToJpeg(photoUri, photoId) ?: photoUri
+        } else {
+            photoUri
+        }
+
         if (!liteRtLmManager.isReady()) {
-            liteRtLmManager.initialize(
-                settings.aiBackend,
-                settings.temperature,
-                settings.topP,
-                settings.topK
-            )
+            liteRtLmManager.initialize(settings)
         }
         liteRtLmManager.askQuestionStreaming(
-            photoUri,
+            processedUri,
             prompt,
             settings.temperature,
             settings.topP,
@@ -534,6 +550,21 @@ class PhotoRepository @Inject constructor(
             )
         } else {
             dao.updateFavorite(photoId, isFavorite)
+        }
+    }
+
+    suspend fun deletePhotos(ids: List<Long>) = withContext(Dispatchers.IO) {
+        ids.forEach { id ->
+            try {
+                // Delete from MediaStore
+                val uri = ContentUris.withAppendedId(getImageCollection(), id)
+                context.contentResolver.delete(uri, null, null)
+                // Delete from local DB
+                dao.delete(id)
+                transientPhotos.remove(id)
+            } catch (e: Exception) {
+                Log.e("PhotoRepository", "Failed to delete photo $id", e)
+            }
         }
     }
 
