@@ -1,28 +1,28 @@
 [
   {
     "id": "gemma-4-e2b",
-    "name": "Google Gemma4 family (effective 2Bilions parameters model)",
+    "name": "Google Gemma 4 E2B (Native Multimodal)",
     "version": "1.0.0",
     "size": "2.41 GB",
     "downloadUrl": "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
     "baseUrl": "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm",
-    "description": "Google's latest Effective 2B model optimized for high-performance on-device multimodal tasks including image, audio, and video understanding.",
+    "description": "Google's latest Effective 2B model optimized for high-performance on-device multimodal tasks including image, audio, and video understanding. Ideal for real-time interaction.",
     "visionSupport": true,
     "toolCall": true,
-    "memoryMinRequired": 6144,
-    "memoryRecommended": 8192,
+    "memoryMinRequired": 2048,
+    "memoryRecommended": 4096,
     "preferredBackend": "gpu",
     "filename": "gemma-4-E2B-it.litertlm",
     "adapter": "gemma"
   },
   {
-    "id": "gemma-4-e2b",
-    "name": "Google Gemma4 family (effective 4Bilions parameters model)",
+    "id": "gemma-4-e4b",
+    "name": "Google Gemma 4 E4B (Advanced Reasoning)",
     "version": "1.0.0",
     "size": "4.56 GB",
     "downloadUrl": "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
     "baseUrl": "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm",
-    "description": "Google's latest Effective 4B model optimized for high-performance on-device multimodal tasks including image, audio, and video understanding.",
+    "description": "Google's most capable on-device model. E4B offers advanced reasoning and high-fidelity multimodal understanding. Featuring 'Thinking Mode' to provide transparent chain-of-thought analysis.",
     "visionSupport": true,
     "toolCall": true,
     "memoryMinRequired": 6144,
@@ -30,21 +30,5 @@
     "preferredBackend": "gpu",
     "filename": "gemma-4-E4B-it.litertlm",
     "adapter": "gemma"
-  },
-  {
-    "id": "fastvlm-0-5b",
-    "name": "Apple FastVLM compact (500Milions parameters model)",
-    "version": "1.0.0",
-    "size": "1.08 GB",
-    "downloadUrl": "https://huggingface.co/litert-community/FastVLM-0.5B/resolve/main/FastVLM-0.5B.litertlm",
-    "baseUrl": "https://huggingface.co/litert-community/FastVLM-0.5B",
-    "description": "Designed by Apple, this is An ultra-lightweight vision-language model (0.5B) designed for instant scene understanding and basic image description on lower-end devices.",
-    "visionSupport": true,
-    "toolCall": false,
-    "memoryMinRequired": 2048,
-    "memoryRecommended": 4096,
-    "preferredBackend": "cpu",
-    "filename": "FastVLM-0.5B.litertlm",
-    "adapter": "fastvlm"
   }
 ]

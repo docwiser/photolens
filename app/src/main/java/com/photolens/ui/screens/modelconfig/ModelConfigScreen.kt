@@ -36,7 +36,7 @@ fun ModelConfigScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("AI Model Configuration") },
+                title = { Text("Models manager") },
                 navigationIcon = {
                     IconButton(
                         onClick = onBack,
@@ -75,46 +75,46 @@ fun ModelConfigScreen(
             }
 
             HorizontalDivider(Modifier.padding(vertical = 16.dp))
-            SectionHeader("Inference Settings")
-
-            // Backend selector
-            BackendSelector(
-                selected = uiState.settings.aiBackend,
-                onSelect = viewModel::setBackend
-            )
-
-            Spacer(Modifier.height(8.dp))
-
-            // Temperature
-            AiSlider(
-                label = "Temperature",
-                value = uiState.settings.temperature,
-                range = 0f..2f,
-                description = "Controls randomness. Lower = more focused, higher = more creative.",
-                format = { "%.2f".format(it) },
-                onValueChange = viewModel::setTemperature
-            )
-
-            // Top-P
-            AiSlider(
-                label = "Top-P",
-                value = uiState.settings.topP,
-                range = 0f..1f,
-                description = "Nucleus sampling probability threshold.",
-                format = { "%.2f".format(it) },
-                onValueChange = viewModel::setTopP
-            )
-
-            // Top-K
-            AiSlider(
-                label = "Top-K",
-                value = uiState.settings.topK.toFloat(),
-                range = 1f..100f,
-                steps = 98,
-                description = "Number of top tokens to consider during generation.",
-                format = { it.roundToInt().toString() },
-                onValueChange = { viewModel.setTopK(it.roundToInt()) }
-            )
+            
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Default.SettingsSuggest,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            "AI Parameters & Configurations",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "To manage AI parameters like temperature, top-p, and top-k, please go to Settings > AI settings.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        onClick = { onNavigate("settings") },
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Go to Settings")
+                    }
+                }
+            }
         }
     }
 }
@@ -187,7 +187,7 @@ fun ModelItem(
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = onVisitRepo, modifier = Modifier.weight(1f)) {
-                    Text("Visit the model page", style = MaterialTheme.typography.labelSmall)
+                    Text("Visit Model Repository (Opens in browser)", style = MaterialTheme.typography.labelSmall)
                 }
                 
                 when (status.downloadStatus) {

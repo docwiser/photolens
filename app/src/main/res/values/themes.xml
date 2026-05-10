@@ -1,4 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.PhotoLens" parent="android:Theme.Material.Light.NoActionBar" />
+
+    <!-- OSS Licenses Activity needs an AppCompat theme -->
+    <style name="Theme.PhotoLens.AppCompat" parent="Theme.AppCompat.DayNight.DarkActionBar">
+        <!-- Customize the theme here if needed -->
+    </style>
 </resources>

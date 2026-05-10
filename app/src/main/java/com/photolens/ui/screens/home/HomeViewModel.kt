@@ -1,11 +1,15 @@
 package com.photolens.ui.screens.home
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.photolens.data.model.*
 import com.photolens.data.repository.PhotoRepository
 import com.photolens.data.local.SettingsDataStore
+import com.photolens.util.SoundManager
+import com.photolens.util.sharePhotos
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import javax.inject.Inject
@@ -28,20 +32,38 @@ data class HomeUiState(
     val selectedPhotoIds: Set<Long> = emptySet(),
     val isOcrLoading: Boolean = false,
     val ocrText: String? = null,
-    val ocrPhoto: Photo? = null
+    val ocrPhoto: Photo? = null,
+    val securityProgress: Float? = null, // null means no operation in progress
+    val securityOperationLabel: String = ""
 )
 
 @HiltViewModel
 class HomeViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
     private val photoRepository: PhotoRepository,
-    private val settingsDataStore: SettingsDataStore
+    private val settingsDataStore: SettingsDataStore,
+    private val soundManager: SoundManager,
+    val ttsManager: com.photolens.util.TtsManager
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(HomeUiState())
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
 
+    val settings: StateFlow<AppSettings> = settingsDataStore.settings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
+
     init {
         viewModelScope.launch {
+            // First, get the startup screen to set the initial tab
+            val initialSettings = settingsDataStore.settings.first()
+            val initialTab = when (initialSettings.startupScreen) {
+                StartupScreen.GALLERY -> 0
+                StartupScreen.COLLECTIONS -> 1
+                StartupScreen.FAVORITES -> 2
+            }
+            _uiState.update { it.copy(selectedTab = initialTab) }
+            if (initialTab == 1) loadAlbums()
+
             combine(
                 photoRepository.getPhotos(),
                 settingsDataStore.settings
@@ -65,12 +87,20 @@ class HomeViewModel @Inject constructor(
 
     private fun updateFilteredPhotos() {
         val state = _uiState.value
+        val settings = settings.value
         var filtered = state.photos
 
         // Filter by tab
         filtered = when (state.selectedTab) {
             2 -> filtered.filter { it.isFavorite }
             else -> filtered
+        }
+
+        // Apply Security Filter for main gallery
+        if (state.selectedTab == 0 && state.currentAlbum == null && state.currentSmartCategory == null) {
+            if (settings.enableSecureCollections) {
+                filtered = filtered.filter { !it.isSecure }
+            }
         }
 
         // Filter by album
@@ -92,6 +122,9 @@ class HomeViewModel @Inject constructor(
     fun onSearch(query: String) {
         _uiState.update { it.copy(searchQuery = query) }
         updateFilteredPhotos()
+        if (_uiState.value.selectedTab == 1) {
+            loadAlbums()
+        }
     }
 
     fun onVisiblePhotosChanged(ids: List<Long>) {
@@ -102,16 +135,40 @@ class HomeViewModel @Inject constructor(
         photoRepository.requestPriorityGeneration(photoId)
     }
 
-    fun loadAlbums() {
+        fun loadAlbums() {
         viewModelScope.launch(Dispatchers.IO) {
+            val settings = settingsDataStore.settings.first()
             val albums = photoRepository.getAlbums()
-            _uiState.update { it.copy(albums = albums) }
+            val searchQuery = _uiState.value.searchQuery
+
+            val filtered = albums.filter { album ->
+                val matchesSearch = if (searchQuery.isNotBlank()) {
+                    album.name.contains(searchQuery, ignoreCase = true)
+                } else true
+
+                if (settings.showSecureCollectionsInList) {
+                    matchesSearch
+                } else {
+                    if (album.isSecure) {
+                        searchQuery.isNotBlank() && matchesSearch
+                    } else {
+                        matchesSearch
+                    }
+                }
+            }
+
+            _uiState.update { it.copy(albums = filtered) }
         }
     }
 
     fun setTab(tab: Int) {
-        _uiState.update { it.copy(selectedTab = tab, currentAlbum = null) }
-        if (tab == 1) loadAlbums()
+        _uiState.update { it.copy(selectedTab = tab, currentAlbum = null, searchQuery = "") }
+        if (tab == 1) {
+             loadAlbums()
+             if (settings.value.autoRefreshCollections) {
+                 loadSmartCollections()
+             }
+        }
         updateFilteredPhotos()
     }
 
@@ -163,7 +220,8 @@ class HomeViewModel @Inject constructor(
                     id = category.hashCode().toLong(),
                     name = category,
                     coverUri = categoryPhotos.firstOrNull()?.uri,
-                    photoCount = categoryPhotos.size
+                    photoCount = categoryPhotos.size,
+                    isSecure = categoryPhotos.any { it.isSecure }
                 )
             }
             _uiState.update { it.copy(smartCollections = smartAlbums) }
@@ -182,6 +240,41 @@ class HomeViewModel @Inject constructor(
         val ids = _uiState.value.selectedPhotoIds
         viewModelScope.launch {
             ids.forEach { photoRepository.requestPriorityGeneration(it) }
+            clearSelection()
+        }
+    }
+
+    fun bulkDelete() {
+        val ids = _uiState.value.selectedPhotoIds.toList()
+        viewModelScope.launch {
+            photoRepository.deletePhotos(ids)
+            soundManager.playSound("delete")
+            _uiState.update { state ->
+                val newPhotos = state.photos.filter { !ids.contains(it.id) }
+                state.copy(photos = newPhotos)
+            }
+            clearSelection()
+            updateFilteredPhotos()
+        }
+    }
+
+    fun bulkAddToCollection(collectionName: String) {
+        val ids = _uiState.value.selectedPhotoIds
+        viewModelScope.launch {
+            ids.forEach { photoRepository.moveToAlbum(it, collectionName) }
+            clearSelection()
+            loadAlbums()
+            loadSmartCollections()
+        }
+    }
+
+    fun bulkRecognizeText() {
+        val ids = _uiState.value.selectedPhotoIds
+        viewModelScope.launch {
+            ids.forEach { id ->
+                val photo = _uiState.value.photos.find { it.id == id }
+                if (photo != null) recognizeText(photo)
+            }
             clearSelection()
         }
     }
@@ -236,9 +329,74 @@ class HomeViewModel @Inject constructor(
         }
     }
 
+    fun updateSort(option: SortOption) {
+        viewModelScope.launch {
+            val current = settingsDataStore.settings.first()
+            settingsDataStore.updateSettings(current.copy(sortOption = option))
+        }
+    }
+
+    fun updateFilters(newSettings: AppSettings) {
+        viewModelScope.launch {
+            settingsDataStore.updateSettings(newSettings)
+        }
+    }
+
+    fun shareCollection(album: Album) {
+        viewModelScope.launch {
+            val photos = photoRepository.getPhotosOnce()
+            val collectionPhotos = photos.filter { it.bucketName == album.name || it.categories.contains(album.name) }
+            sharePhotos(context, collectionPhotos.map { it.uri }, settings.value)
+        }
+    }
+
+    fun renameCollection(album: Album, newName: String) {
+        viewModelScope.launch {
+            photoRepository.renameCollection(album.name, newName)
+            loadAlbums()
+            loadSmartCollections()
+        }
+    }
+
+    fun copyCollectionTo(album: Album, targetAlbumName: String) {
+        viewModelScope.launch {
+            val photos = photoRepository.getPhotosOnce()
+            val collectionPhotos = photos.filter { it.bucketName == album.name || it.categories.contains(album.name) }
+            collectionPhotos.forEach { photo ->
+                photoRepository.copyToAlbum(photo.id, targetAlbumName)
+            }
+            loadAlbums()
+            loadSmartCollections()
+        }
+    }
+
+    fun toggleCollectionSecurity(album: Album, secure: Boolean) {
+        viewModelScope.launch {
+            val photos = photoRepository.getPhotosOnce()
+            val collectionPhotos = photos.filter { it.bucketName == album.name || it.categories.contains(album.name) }
+            val total = collectionPhotos.size
+            if (total == 0) return@launch
+
+            _uiState.update { it.copy(
+                securityProgress = 0f,
+                securityOperationLabel = if (secure) "Securing ${album.name}..." else "Restoring ${album.name}..."
+            ) }
+
+            collectionPhotos.forEachIndexed { index, photo ->
+                photoRepository.updateSecure(photo.id, secure)
+                _uiState.update { it.copy(securityProgress = (index + 1).toFloat() / total) }
+            }
+
+            _uiState.update { it.copy(securityProgress = null) }
+            loadAlbums()
+            loadSmartCollections()
+        }
+    }
+
     fun deletePhoto(id: Long) {
         viewModelScope.launch {
             photoRepository.deletePhotos(listOf(id))
+            soundManager.playSound("delete")
             _uiState.update { state ->
                 val newPhotos = state.photos.filter { it.id != id }
                 state.copy(photos = newPhotos)

@@ -3,11 +3,18 @@ package com.photolens.util
 import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.core.content.FileProvider
+import androidx.exifinterface.media.ExifInterface
+import com.photolens.data.model.AppSettings
 import com.photolens.data.model.DescriptionState
 import com.photolens.data.model.JsonModel
 import com.photolens.data.model.Photo
 import org.json.JSONArray
+import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -42,55 +49,151 @@ fun formatEta(seconds: Long): String = when {
 }
 
 fun buildPhotoContentDescription(photo: Photo): String {
-    val dateStr = formatPhotoDate(photo.dateTaken)
-    val locationStr = buildLocationString(photo.latitude, photo.longitude)
-    val locationPart = if (locationStr.isNotEmpty()) ", $locationStr" else ""
-    val categories = if (photo.categories.isNotEmpty()) "Categories: ${photo.categories.joinToString()}. " else ""
-
+    val datetime = formatPhotoDate(photo.dateTaken)
+    val collectionOrDevice = if (photo.bucketName.isNotBlank()) photo.bucketName else android.os.Build.MODEL
+    val location = buildLocationString(photo.latitude, photo.longitude)
+    val locationPart = if (location.isNotEmpty()) " at $location" else ""
+    
     return when (photo.descriptionState) {
-        DescriptionState.NOT_GENERATED ->
-            "Photo taken on $dateStr$locationPart. Description not generated"
-        DescriptionState.GENERATING ->
-            "Photo taken on $dateStr$locationPart. Description generating"
-        DescriptionState.GENERATED -> {
-            val mainDesc = photo.description ?: ""
-            if (mainDesc.isNotBlank()) {
-                "Photo. $mainDesc $categories$dateStr$locationPart"
-            } else {
-                "Photo. $categories$dateStr$locationPart"
-            }
+        DescriptionState.NOT_GENERATED -> 
+            "Photo taken at $datetime in $collectionOrDevice$locationPart. description not generated"
+        DescriptionState.GENERATING -> {
+            val partial = photo.description ?: ""
+            if (partial.isNotBlank()) "Photo taken at $datetime in $collectionOrDevice$locationPart. description generating: $partial"
+            else "Photo taken at $datetime in $collectionOrDevice$locationPart. description generating"
         }
-        DescriptionState.ERROR ->
-            "Photo taken on $dateStr$locationPart. Description failed"
+        DescriptionState.ERROR -> 
+            "Photo taken at $datetime in $collectionOrDevice$locationPart. error"
+        DescriptionState.GENERATED -> {
+            val desc = photo.description ?: ""
+            "photo. $desc $datetime in $collectionOrDevice$locationPart"
+        }
     }
 }
 
 fun buildLocationString(lat: Double?, lon: Double?): String {
-    // For actual reverse geocoding you'd use a Geocoder, but keep it lightweight
-    return if (lat != null && lon != null) "Location available" else ""
+    return if (lat != null && lon != null) "location available" else ""
 }
 
-fun sharePhoto(context: Context, uri: Uri) {
+fun localizeUri(context: Context, uri: Uri): Uri {
+    if (uri.scheme == "file") return uri
+    
+    try {
+        val tempFile = File(context.cacheDir, "local_${System.currentTimeMillis()}_${uri.lastPathSegment ?: "image"}.jpg")
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            tempFile.outputStream().use { output ->
+                input.copyTo(output)
+            }
+        }
+        return Uri.fromFile(tempFile)
+    } catch (e: Exception) {
+        e.printStackTrace()
+        return uri
+    }
+}
+
+fun sharePhoto(context: Context, uri: Uri, settings: AppSettings? = null) {
+    val needsProcessing = settings != null && (
+            settings.removeLocationOnShare || 
+            settings.removeMetadataOnShare || 
+            (settings.convertHeifToJpeg && isHeif(context, uri))
+    )
+
+    val finalUri = if (needsProcessing) {
+        prepareSecurePhoto(context, uri, settings!!)
+    } else {
+        uri
+    }
+
     val intent = Intent(Intent.ACTION_SEND).apply {
-        type = "image/*"
-        putExtra(Intent.EXTRA_STREAM, uri)
+        type = if (needsProcessing || isHeif(context, uri)) "image/jpeg" else "image/*"
+        putExtra(Intent.EXTRA_STREAM, finalUri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     context.startActivity(Intent.createChooser(intent, "Share photo"))
 }
 
-fun sharePhotos(context: Context, uris: List<Uri>) {
+fun sharePhotos(context: Context, uris: List<Uri>, settings: AppSettings? = null) {
     if (uris.isEmpty()) return
     if (uris.size == 1) {
-        sharePhoto(context, uris[0])
+        sharePhoto(context, uris[0], settings)
         return
     }
+
+    val anyHeif = uris.any { isHeif(context, it) }
+    val needsProcessing = settings != null && (
+            settings.removeLocationOnShare || 
+            settings.removeMetadataOnShare || 
+            (settings.convertHeifToJpeg && anyHeif)
+    )
+
+    val finalUris = if (needsProcessing) {
+        uris.map { 
+            if (settings!!.removeLocationOnShare || settings.removeMetadataOnShare || (settings.convertHeifToJpeg && isHeif(context, it))) {
+                prepareSecurePhoto(context, it, settings)
+            } else {
+                it
+            }
+        }
+    } else {
+        uris
+    }
+
     val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
         type = "image/*"
-        putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+        putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(finalUris))
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     context.startActivity(Intent.createChooser(intent, "Share ${uris.size} photos"))
+}
+
+private fun isHeif(context: Context, uri: Uri): Boolean {
+    val type = context.contentResolver.getType(uri) ?: ""
+    return type.contains("heif", ignoreCase = true) || type.contains("heic", ignoreCase = true)
+}
+
+private fun prepareSecurePhoto(context: Context, uri: Uri, settings: AppSettings): Uri {
+    try {
+        val tempFile = File(context.cacheDir, "shared_${System.currentTimeMillis()}_${uri.lastPathSegment}.jpg")
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            val bitmap = BitmapFactory.decodeStream(input)
+            FileOutputStream(tempFile).use { output ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 95, output)
+            }
+        }
+
+        val exif = try { ExifInterface(tempFile.absolutePath) } catch (e: Exception) { null }
+        
+        if (exif != null) {
+            if (settings.removeLocationOnShare) {
+                exif.setLatLong(0.0, 0.0)
+                exif.setAttribute(ExifInterface.TAG_GPS_LATITUDE, null)
+                exif.setAttribute(ExifInterface.TAG_GPS_LONGITUDE, null)
+                exif.setAttribute(ExifInterface.TAG_GPS_LATITUDE_REF, null)
+                exif.setAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF, null)
+            }
+            
+            if (settings.removeMetadataOnShare) {
+                exif.setAttribute(ExifInterface.TAG_MAKE, null)
+                exif.setAttribute(ExifInterface.TAG_MODEL, null)
+                exif.setAttribute(ExifInterface.TAG_SOFTWARE, null)
+                exif.setAttribute(ExifInterface.TAG_ARTIST, null)
+                exif.setAttribute(ExifInterface.TAG_COPYRIGHT, null)
+                exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, null)
+                exif.setAttribute(ExifInterface.TAG_F_NUMBER, null)
+                exif.setAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS, null)
+                exif.setAttribute(ExifInterface.TAG_DATETIME, null)
+                exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, null)
+                exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, null)
+            }
+            
+            exif.saveAttributes()
+        }
+        return FileProvider.getUriForFile(context, "${context.packageName}.provider", tempFile)
+    } catch (e: Exception) {
+        e.printStackTrace()
+        return uri
+    }
 }
 
 fun shareText(context: Context, text: String) {

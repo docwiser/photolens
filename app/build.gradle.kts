@@ -4,6 +4,7 @@ plugins {
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.ksp)
     alias(libs.plugins.hilt.android)
+    id("com.google.android.gms.oss-licenses-plugin")
 }
 
 android {
@@ -72,6 +73,7 @@ android {
 dependencies {
     // Core
     implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.biometric)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.activity.compose)
 
@@ -107,7 +109,7 @@ dependencies {
     implementation(libs.coil.compose)
 
     // LiteRT-LM (Google AI Edge)
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.10.0")
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.11.0")
 
     // OkHttp for model download
     implementation(libs.okhttp)
@@ -120,6 +122,9 @@ dependencies {
 
     // Accompanist Permissions
     implementation(libs.accompanist.permissions)
+
+    // OSS Licenses
+    implementation(libs.google.oss.licenses)
 
     // Markdown Renderer
 

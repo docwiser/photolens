@@ -6,360 +6,341 @@ import android.database.Cursor
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import android.util.Log
 import androidx.core.content.FileProvider
-import com.photolens.data.local.*
+import com.photolens.data.local.AnalysisResult
+import com.photolens.data.local.LiteRtLmManager
+import com.photolens.data.local.PhotoDescriptionDao
+import com.photolens.data.local.PhotoDescriptionEntity
+import com.photolens.data.local.SettingsDataStore
+import com.photolens.data.local.StreamResult
 import com.photolens.data.model.*
+import com.photolens.util.*
 import dagger.hilt.android.qualifiers.ApplicationContext
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.withContext
+import java.io.File
 import javax.inject.Inject
 import javax.inject.Singleton
-import android.util.Log
-import kotlinx.coroutines.*
-import java.util.concurrent.ConcurrentHashMap
 
 @Singleton
 class PhotoRepository @Inject constructor(
     @ApplicationContext private val context: Context,
     private val dao: PhotoDescriptionDao,
-    private val liteRtLmManager: LiteRtLmManager,
-    private val settingsDataStore: SettingsDataStore
+    private val settingsDataStore: SettingsDataStore,
+    private val liteRtLmManager: LiteRtLmManager
 ) {
-    private val repositoryScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private val visiblePhotoIds = MutableStateFlow<List<Long>>(emptyList())
-    private val priorityQueue = MutableStateFlow<List<Long>>(emptyList())
-    private val transientPhotos = ConcurrentHashMap<Long, Photo>()
-    private var workerJob: Job? = null
-    private var currentGenerationJob: Job? = null
-    private var currentPhotoId: Long? = null
+    private val transientPhotos = mutableMapOf<Long, Photo>()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    init {
-        startWorker()
-    }
-
-    private fun anyModelDownloaded(context: Context): Boolean {
-        val models = com.photolens.util.loadModels(context)
-        return models.any { ModelDownloadService.isModelDownloaded(context, it.filename) }
-    }
-
-    private fun startWorker() {
-        workerJob?.cancel()
-        workerJob = repositoryScope.launch {
-            // Monitor for priority requests to interrupt auto-generation
-            launch {
-                priorityQueue.collect { queue ->
-                    val curId = currentPhotoId
-                    if (curId != null && queue.isNotEmpty() && !queue.contains(curId)) {
-                        // If current generating photo is NOT in priority queue, it's an auto-gen
-                        // Interrupt it to prioritize the manual request
-                        currentGenerationJob?.cancel("Prioritize manual request")
-                    }
-                }
-            }
-
-            while (isActive) {
-                val nextId = findNextPhotoToGenerate()
-                if (nextId != null) {
-                    // If model is missing, wait a bit instead of failing repeatedly
-                    if (!anyModelDownloaded(context)) {
-                        delay(10000) // Wait 10s before checking again
-                        continue
-                    }
-
-                    currentPhotoId = nextId
-                    currentGenerationJob = launch {
-                        val photo = getPhoto(nextId)
-                        if (photo != null && (photo.descriptionState == DescriptionState.NOT_GENERATED || 
-                            priorityQueue.value.contains(nextId))) {
-                            generateDescriptionInternal(photo)
-                        }
-                        priorityQueue.update { it.filter { id -> id != nextId } }
-                    }
-                    currentGenerationJob?.join()
-                    currentGenerationJob = null
-                    currentPhotoId = null
-                } else {
-                    // Wait for changes in visible photos or priority queue
-                    combine(visiblePhotoIds, priorityQueue) { _, _ -> }.first { 
-                        findNextPhotoToGenerate() != null 
-                    }
-                }
-            }
-        }
-    }
-
-    private suspend fun findNextPhotoToGenerate(): Long? {
-        val photos = getPhotosOnce()
+    fun getPhotos(): Flow<List<Photo>> = combine(
+        dao.getAllDescriptions(),
+        settingsDataStore.settings
+    ) { entities, settings ->
+        val descMap = entities.associateBy { it.photoId }
+        val mediaStorePhotos = queryMediaStore(settings)
         
-        // 1. Priority queue first
-        val priorityId = priorityQueue.value.firstOrNull { id ->
-            val p = photos.firstOrNull { it.id == id }
-            p?.descriptionState != DescriptionState.GENERATED && p?.descriptionState != DescriptionState.GENERATING
+        val securePhotos = entities.filter { it.isSecure && it.securePath != null }.map { entity ->
+            Photo(
+                id = entity.photoId,
+                uri = Uri.fromFile(File(entity.securePath!!)),
+                originalUri = entity.originalUri?.let { Uri.parse(it) },
+                displayName = entity.displayName ?: File(entity.securePath!!).name.substringAfter("_"),
+                dateTaken = entity.dateTaken ?: 0L,
+                width = entity.width ?: 0,
+                height = entity.height ?: 0,
+                mimeType = entity.mimeType ?: "image/*",
+                bucketName = entity.bucketName ?: "Secure",
+                description = entity.description,
+                thoughts = entity.thoughts,
+                descriptionState = entity.state.let {
+                    try { DescriptionState.valueOf(it) } catch (e: Exception) { DescriptionState.NOT_GENERATED }
+                },
+                ocrText = entity.ocrText,
+                categories = entity.categories?.split(",")?.filter { it.isNotBlank() } ?: emptyList(),
+                error = entity.error,
+                isFavorite = entity.isFavorite,
+                isSecure = true,
+                rotation = entity.rotation
+            )
         }
-        if (priorityId != null) return priorityId
 
-        // 2. Visible photos next
+        val allPhotos = (mediaStorePhotos + transientPhotos.values + securePhotos).distinctBy { it.id }
+        
+        val mapped = allPhotos.map { photo ->
+            val entity = descMap[photo.id]
+            photo.copy(
+                uri = entity?.securePath?.let { Uri.fromFile(File(it)) } ?: photo.uri,
+                originalUri = entity?.originalUri?.let { Uri.parse(it) },
+                description = entity?.description,
+                thoughts = entity?.thoughts,
+                descriptionState = entity?.state?.let {
+                    try { DescriptionState.valueOf(it) } catch (e: Exception) { DescriptionState.NOT_GENERATED }
+                } ?: photo.descriptionState,
+                ocrText = entity?.ocrText,
+                categories = entity?.categories?.split(",")?.filter { it.isNotBlank() } ?: photo.categories,
+                error = entity?.error,
+                isFavorite = entity?.isFavorite ?: photo.isFavorite,
+                isSecure = entity?.isSecure ?: photo.isSecure,
+                rotation = entity?.rotation ?: photo.rotation
+            )
+        }
+
+        // Apply Sorting
+        sortPhotos(mapped, settings)
+    }
+
+    private fun sortPhotos(photos: List<Photo>, settings: AppSettings): List<Photo> {
+        val comparator = when(settings.sortOption) {
+            SortOption.DATE_TAKEN_DESC -> compareByDescending<Photo> { it.dateTaken }
+            SortOption.DATE_TAKEN_ASC -> compareBy<Photo> { it.dateTaken }
+            SortOption.DATE_ADDED_DESC -> compareByDescending<Photo> { it.id }
+            SortOption.DATE_ADDED_ASC -> compareBy<Photo> { it.id }
+            SortOption.FILE_NAME_ASC -> compareBy<Photo> { it.displayName.lowercase() }
+            SortOption.FILE_NAME_DESC -> compareByDescending<Photo> { it.displayName.lowercase() }
+            SortOption.FILE_SIZE_DESC -> compareByDescending<Photo> { it.width * it.height }
+            SortOption.FILE_SIZE_ASC -> compareBy<Photo> { it.width * it.height }
+        }
+        return photos.sortedWith(comparator)
+    }
+
+    suspend fun getPhotosOnce(): List<Photo> = withContext(Dispatchers.IO) {
         val settings = settingsDataStore.settings.first()
-        if (!settings.autoGenerateDescriptions) return null
+        val entities = dao.getAllDescriptions().first()
+        val descMap = entities.associateBy { it.photoId }
+        val mediaStorePhotos = queryMediaStore(settings)
+        
+        val securePhotos = entities.filter { it.isSecure && it.securePath != null }.map { entity ->
+            Photo(
+                id = entity.photoId,
+                uri = Uri.fromFile(File(entity.securePath!!)),
+                originalUri = entity.originalUri?.let { Uri.parse(it) },
+                displayName = entity.displayName ?: File(entity.securePath!!).name.substringAfter("_"),
+                dateTaken = entity.dateTaken ?: 0L,
+                width = entity.width ?: 0,
+                height = entity.height ?: 0,
+                mimeType = entity.mimeType ?: "image/*",
+                bucketName = entity.bucketName ?: "Secure",
+                description = entity.description,
+                thoughts = entity.thoughts,
+                descriptionState = entity.state.let {
+                    try { DescriptionState.valueOf(it) } catch (e: Exception) { DescriptionState.NOT_GENERATED }
+                },
+                ocrText = entity.ocrText,
+                categories = entity.categories?.split(",")?.filter { it.isNotBlank() } ?: emptyList(),
+                error = entity.error,
+                isFavorite = entity.isFavorite,
+                isSecure = true,
+                rotation = entity.rotation
+            )
+        }
 
-        return visiblePhotoIds.value.firstOrNull { id ->
-            val p = photos.firstOrNull { it.id == id }
-            p?.descriptionState == DescriptionState.NOT_GENERATED
+        val allPhotos = (mediaStorePhotos + transientPhotos.values + securePhotos).distinctBy { it.id }
+        
+        val mapped = allPhotos.map { photo ->
+            val entity = descMap[photo.id]
+            photo.copy(
+                uri = entity?.securePath?.let { Uri.fromFile(File(it)) } ?: photo.uri,
+                originalUri = entity?.originalUri?.let { Uri.parse(it) },
+                description = entity?.description,
+                thoughts = entity?.thoughts,
+                descriptionState = entity?.state?.let {
+                    try { DescriptionState.valueOf(it) } catch (e: Exception) { DescriptionState.NOT_GENERATED }
+                } ?: photo.descriptionState,
+                ocrText = entity?.ocrText,
+                categories = entity?.categories?.split(",")?.filter { it.isNotBlank() } ?: photo.categories,
+                error = entity?.error,
+                isFavorite = entity?.isFavorite ?: photo.isFavorite,
+                isSecure = entity?.isSecure ?: photo.isSecure,
+                rotation = entity?.rotation ?: photo.rotation
+            )
+        }
+        sortPhotos(mapped, settings)
+    }
+
+    private fun queryMediaStore(settings: AppSettings): List<Photo> {
+        val photos = mutableListOf<Photo>()
+        photos.addAll(queryCollection(getMediaStoreCollection(true), settings, false))
+        if (settings.showVideos) {
+            photos.addAll(queryCollection(getMediaStoreCollection(false), settings, true))
+        }
+        return photos
+    }
+
+    private fun queryCollection(collection: Uri, settings: AppSettings, isVideo: Boolean): List<Photo> {
+        val list = mutableListOf<Photo>()
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.DATE_TAKEN,
+            MediaStore.MediaColumns.WIDTH,
+            MediaStore.MediaColumns.HEIGHT,
+            MediaStore.MediaColumns.MIME_TYPE,
+            MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
+            MediaStore.MediaColumns.DATE_ADDED
+        )
+
+        val selection = mutableListOf<String>()
+        val selectionArgs = mutableListOf<String>()
+
+        // Advanced Filters
+        if (settings.minWidth > 0) {
+            selection.add("${MediaStore.MediaColumns.WIDTH} >= ?")
+            selectionArgs.add(settings.minWidth.toString())
+        }
+        if (settings.maxWidth < Int.MAX_VALUE) {
+            selection.add("${MediaStore.MediaColumns.WIDTH} <= ?")
+            selectionArgs.add(settings.maxWidth.toString())
+        }
+        if (settings.minHeight > 0) {
+            selection.add("${MediaStore.MediaColumns.HEIGHT} >= ?")
+            selectionArgs.add(settings.minHeight.toString())
+        }
+        if (settings.maxHeight < Int.MAX_VALUE) {
+            selection.add("${MediaStore.MediaColumns.HEIGHT} <= ?")
+            selectionArgs.add(settings.maxHeight.toString())
+        }
+        if (settings.fromDate > 0) {
+            selection.add("${MediaStore.MediaColumns.DATE_TAKEN} >= ?")
+            selectionArgs.add(settings.fromDate.toString())
+        }
+        if (settings.toDate < Long.MAX_VALUE) {
+            selection.add("${MediaStore.MediaColumns.DATE_TAKEN} <= ?")
+            selectionArgs.add(settings.toDate.toString())
+        }
+        if (settings.minSize > 0) {
+            selection.add("${MediaStore.MediaColumns.SIZE} >= ?")
+            selectionArgs.add(settings.minSize.toString())
+        }
+        if (settings.maxSize < Long.MAX_VALUE) {
+            selection.add("${MediaStore.MediaColumns.SIZE} <= ?")
+            selectionArgs.add(settings.maxSize.toString())
+        }
+        if (settings.mimeTypes.isNotEmpty()) {
+            val placeholders = settings.mimeTypes.joinToString(",") { "?" }
+            selection.add("${MediaStore.MediaColumns.MIME_TYPE} IN ($placeholders)")
+            selectionArgs.addAll(settings.mimeTypes)
+        }
+
+        if (!settings.showScreenshots) {
+            selection.add("${MediaStore.MediaColumns.BUCKET_DISPLAY_NAME} NOT LIKE ?")
+            selectionArgs.add("%Screenshot%")
+            selection.add("${MediaStore.MediaColumns.DISPLAY_NAME} NOT LIKE ?")
+            selectionArgs.add("%Screenshot%")
+        }
+        
+        if (!isVideo && !settings.showRawPhotos) {
+            selection.add("${MediaStore.MediaColumns.MIME_TYPE} NOT LIKE ?")
+            selectionArgs.add("%image/x-adobe-dng%")
+            selection.add("${MediaStore.MediaColumns.MIME_TYPE} NOT LIKE ?")
+            selectionArgs.add("%image/x-canon-cr2%")
+        }
+
+        val finalSelection = if (selection.isEmpty()) null else selection.joinToString(" AND ")
+        val finalArgs = if (selectionArgs.isEmpty()) null else selectionArgs.toTypedArray()
+
+        context.contentResolver.query(
+            collection,
+            projection,
+            finalSelection,
+            finalArgs,
+            null
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+            val dateCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_TAKEN)
+            val widthCol = cursor.getColumnIndex(MediaStore.MediaColumns.WIDTH)
+            val heightCol = cursor.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
+            val mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+            val bucketCol = cursor.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+            val addedCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
+
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(idCol)
+                val uri = ContentUris.withAppendedId(collection, id)
+                val displayName = cursor.getString(nameCol) ?: ""
+
+                if (!settings.showHiddenFiles && displayName.startsWith(".")) continue
+
+                list.add(
+                    Photo(
+                        id = id,
+                        uri = uri,
+                        displayName = displayName,
+                        dateTaken = cursor.getLong(dateCol).takeIf { it > 0 } ?: (cursor.getLong(addedCol) * 1000),
+                        width = if (widthCol != -1) cursor.getInt(widthCol) else 0,
+                        height = if (heightCol != -1) cursor.getInt(heightCol) else 0,
+                        mimeType = cursor.getString(mimeCol) ?: "",
+                        bucketName = if (bucketCol != -1) cursor.getString(bucketCol) ?: "" else ""
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    private fun getMediaStoreCollection(isImage: Boolean): Uri {
+        return if (isImage) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+            } else {
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            }
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+            } else {
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            }
         }
     }
 
-    fun setVisiblePhotos(ids: List<Long>) {
-        visiblePhotoIds.value = ids
-    }
+    suspend fun generateDescription(photoId: Long) {
+        val photo = getPhoto(photoId) ?: return
+        if (photo.descriptionState == DescriptionState.GENERATING) return
 
-    fun requestPriorityGeneration(photoId: Long) {
-        priorityQueue.update { (it + photoId).distinct() }
-    }
-
-    suspend fun cancelGeneration(photoId: Long) {
-        if (currentPhotoId == photoId) {
-            currentGenerationJob?.cancel("User cancelled")
-        }
-        priorityQueue.update { it.filter { id -> id != photoId } }
         dao.upsert(
             PhotoDescriptionEntity(
                 photoId = photoId,
                 description = null,
-                state = DescriptionState.NOT_GENERATED.name,
-                error = null
+                state = DescriptionState.GENERATING.name,
+                categories = null
             )
         )
-    }
 
-    fun getPhotos(): Flow<List<Photo>> = dao.getAllDescriptions().map { entities ->
-        val descMap = entities.associateBy { it.photoId }
-        val mediaStorePhotos = queryMediaStore()
-        val allPhotos = (mediaStorePhotos + transientPhotos.values).distinctBy { it.id }
-        
-        allPhotos.map { photo ->
-            val entity = descMap[photo.id]
-            photo.copy(
-                description = entity?.description,
-                descriptionState = entity?.state?.let {
-                    DescriptionState.valueOf(it)
-                } ?: DescriptionState.NOT_GENERATED,
-                ocrText = entity?.ocrText,
-                categories = entity?.categories?.split(",")?.filter { it.isNotBlank() } ?: emptyList(),
-                error = entity?.error,
-                isFavorite = entity?.isFavorite ?: photo.isFavorite
-            )
-        }
-    }
-
-    suspend fun getPhotosOnce(): List<Photo> = withContext(Dispatchers.IO) {
-        val entities = dao.getAllDescriptions().first()
-        val descMap = entities.associateBy { it.photoId }
-        val mediaStorePhotos = queryMediaStore()
-        val allPhotos = (mediaStorePhotos + transientPhotos.values).distinctBy { it.id }
-        
-        allPhotos.map { photo ->
-            val entity = descMap[photo.id]
-            photo.copy(
-                description = entity?.description,
-                descriptionState = entity?.state?.let {
-                    DescriptionState.valueOf(it)
-                } ?: DescriptionState.NOT_GENERATED,
-                ocrText = entity?.ocrText,
-                categories = entity?.categories?.split(",")?.filter { it.isNotBlank() } ?: emptyList(),
-                error = entity?.error,
-                isFavorite = entity?.isFavorite ?: photo.isFavorite
-            )
-        }
-    }
-
-    fun observePhoto(id: Long): Flow<Photo?> = getPhotos().map { photos ->
-        photos.firstOrNull { it.id == id }
-    }
-
-    suspend fun getPhoto(id: Long): Photo? = withContext(Dispatchers.IO) {
-        val transientPhoto = transientPhotos[id]
-        if (transientPhoto != null) {
-            val entity = dao.getDescription(id)
-            return@withContext transientPhoto.copy(
-                description = entity?.description,
-                descriptionState = entity?.state?.let {
-                    DescriptionState.valueOf(it)
-                } ?: DescriptionState.NOT_GENERATED,
-                ocrText = entity?.ocrText,
-                categories = entity?.categories?.split(",")?.filter { it.isNotBlank() } ?: emptyList(),
-                error = entity?.error,
-                isFavorite = entity?.isFavorite ?: transientPhoto.isFavorite
-            )
-        }
-
-        queryMediaStore().firstOrNull { it.id == id }?.let { photo ->
-            val entity = dao.getDescription(id)
-            photo.copy(
-                description = entity?.description,
-                descriptionState = entity?.state?.let {
-                    DescriptionState.valueOf(it)
-                } ?: DescriptionState.NOT_GENERATED,
-                ocrText = entity?.ocrText,
-                categories = entity?.categories?.split(",")?.filter { it.isNotBlank() } ?: emptyList(),
-                error = entity?.error,
-                isFavorite = entity?.isFavorite ?: photo.isFavorite
-            )
-        }
-    }
-
-    suspend fun getPhotoFromUri(uri: Uri): Photo? = withContext(Dispatchers.IO) {
-        val originalUriStr = uri.toString()
-        val photoId = originalUriStr.hashCode().toLong()
-
-        // Try to resolve to a MediaStore ID if possible
-        var resolvedId: Long? = null
-        if (uri.authority == MediaStore.AUTHORITY) {
+        scope.launch {
             try {
-                resolvedId = ContentUris.parseId(uri)
-            } catch (e: Exception) {}
-        }
-
-        if (resolvedId != null) {
-            val photo = getPhoto(resolvedId)
-            if (photo != null) return@withContext photo
-        }
-
-        // If not a MediaStore URI or resolution failed, copy to cache to ensure we have a real file and permission
-        val fileName = "cached_${photoId}.jpg"
-        val cacheFile = java.io.File(context.cacheDir, fileName)
-        
-        if (!cacheFile.exists()) {
-            try {
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    cacheFile.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
-                }
+                generateDescriptionInternal(photo)
             } catch (e: Exception) {
-                Log.e("PhotoRepository", "Failed to copy URI to cache", e)
-                // If we can't copy it, we might still try to use the original URI if it's a file URI
-                if (uri.scheme != "file") return@withContext null
-            }
-        }
-
-        val cachedUri = if (cacheFile.exists()) {
-            try {
-                FileProvider.getUriForFile(context, "${context.packageName}.provider", cacheFile)
-            } catch (e: Exception) {
-                Log.e("PhotoRepository", "FileProvider failed", e)
-                Uri.fromFile(cacheFile)
-            }
-        } else {
-            uri
-        }
-
-        // Otherwise, try to query metadata or use placeholder
-        val projection = arrayOf(
-            MediaStore.MediaColumns.DISPLAY_NAME,
-            MediaStore.MediaColumns.MIME_TYPE,
-            MediaStore.MediaColumns.DATE_TAKEN
-        )
-        
-        var photo = Photo(
-            id = photoId,
-            uri = cachedUri,
-            displayName = uri.lastPathSegment ?: "Shared Photo",
-            dateTaken = System.currentTimeMillis()
-        )
-
-        try {
-            context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val nameIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
-                    val mimeIdx = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
-                    val dateIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN)
-                    
-                    photo = photo.copy(
-                        displayName = if (nameIdx >= 0) cursor.getString(nameIdx) ?: photo.displayName else photo.displayName,
-                        mimeType = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else "",
-                        dateTaken = if (dateIdx >= 0) cursor.getLong(dateIdx) else photo.dateTaken
+                Log.e("PhotoRepository", "Generation failed", e)
+                dao.upsert(
+                    PhotoDescriptionEntity(
+                        photoId = photoId,
+                        description = null,
+                        state = DescriptionState.ERROR.name,
+                        error = e.localizedMessage
                     )
-                }
+                )
             }
-        } catch (e: Exception) {
-            Log.e("PhotoRepository", "Failed to query URI metadata", e)
         }
-
-        // Cache shared photo for background workers
-        transientPhotos[photo.id] = photo
-
-        // Check for saved description for this URI (using hash as ID)
-        val entity = dao.getDescription(photo.id)
-        photo.copy(
-            description = entity?.description,
-            descriptionState = entity?.state?.let {
-                DescriptionState.valueOf(it)
-            } ?: DescriptionState.NOT_GENERATED,
-            ocrText = entity?.ocrText,
-            categories = entity?.categories?.split(",")?.filter { it.isNotBlank() } ?: emptyList(),
-            error = entity?.error,
-            isFavorite = entity?.isFavorite ?: photo.isFavorite
-        )
-    }
-
-    suspend fun generateDescription(photo: Photo) {
-        requestPriorityGeneration(photo.id)
     }
 
     private suspend fun generateDescriptionInternal(photo: Photo) {
         val settings = settingsDataStore.settings.first()
-        dao.upsert(
-            PhotoDescriptionEntity(
-                photoId = photo.id,
-                description = null,
-                state = DescriptionState.GENERATING.name,
-                error = null
-            )
-        )
+        val models = loadModels(context)
+        val currentModel = models.find { it.id == settings.currentModelId } ?: models.first()
+
+        val processedUri = ensureAiCompatibleUri(photo.uri, photo.id, photo.mimeType, photo.displayName)
+
+        if (!liteRtLmManager.isReady()) {
+            liteRtLmManager.initialize(settings)
+        }
+
+        val result = liteRtLmManager.analyzePhoto(processedUri, currentModel, settings)
+
         try {
-            // Check for HEIC/HEIF and convert to JPEG if needed
-            val isHeic = isHeif(photo.uri, photo.mimeType, photo.displayName)
-
-            val processedUri = if (isHeic) {
-                convertToJpeg(photo.uri, photo.id) ?: photo.uri
-            } else {
-                photo.uri
-            }
-
-            val models = com.photolens.util.loadModels(context)
-            val currentModel = models.find { it.id == settings.currentModelId } ?: models.first()
-
-            if (!liteRtLmManager.isReady()) {
-                try {
-                    liteRtLmManager.initialize(settings)
-                } catch (e: IllegalStateException) {
-                    if (e.message?.contains("Model file not found") == true) {
-                        // Skip for now, don't mark as error if it's auto-gen
-                        dao.upsert(
-                            PhotoDescriptionEntity(
-                                photoId = photo.id,
-                                description = null,
-                                state = DescriptionState.NOT_GENERATED.name,
-                                error = null
-                            )
-                        )
-                        return
-                    }
-                    throw e
-                }
-            }
-            val jsonResponse = liteRtLmManager.analyzePhoto(
-                processedUri,
-                currentModel,
-                settings.temperature,
-                settings.topP,
-                settings.topK
-            )
-
-            val json = org.json.JSONObject(jsonResponse)
+            val json = org.json.JSONObject(result.text)
             var description = json.optString("description")
-            
             val categoriesArray = json.optJSONArray("categories")
             val categoriesList = mutableListOf<String>()
             if (categoriesArray != null) {
@@ -368,276 +349,336 @@ class PhotoRepository @Inject constructor(
                 }
             }
             
-            // Fallback: If description is missing or looks like raw JSON, use askQuestion to get a plain text description
-            if (description.isBlank() || (description.startsWith("{") && description.contains("\"categories\""))) {
-                var fallbackDesc = ""
-                try {
-                    liteRtLmManager.askQuestionStreaming(
-                        processedUri,
-                        "Provide a one-sentence, concise description of this photo.",
-                        settings.temperature,
-                        settings.topP,
-                        settings.topK
-                    ).collect { chunk ->
-                        fallbackDesc += chunk
-                    }
-                    if (fallbackDesc.isNotBlank()) {
-                        description = fallbackDesc.trim()
-                    }
-                } catch (e: Exception) {
-                    Log.e("PhotoRepository", "Fallback description failed", e)
-                }
-            }
-
             if (description.isBlank()) {
-                description = if (categoriesList.isNotEmpty()) {
-                    "Photo of ${categoriesList.joinToString().lowercase()}."
-                } else {
-                    "AI Photo"
+                var fallbackDesc = ""
+                liteRtLmManager.askQuestionStreaming(processedUri, "Describe this photo concisely.", settings).collect { res ->
+                    if (!res.isDone) {
+                        fallbackDesc += res.text
+                        if (settings.enableStreaming) {
+                            dao.upsert(
+                                PhotoDescriptionEntity(
+                                    photoId = photo.id,
+                                    description = fallbackDesc,
+                                    state = DescriptionState.GENERATING.name
+                                )
+                            )
+                        }
+                    }
                 }
+                description = fallbackDesc.trim()
             }
-            
-            val categoriesString = categoriesList.joinToString(",")
 
             dao.upsert(
                 PhotoDescriptionEntity(
                     photoId = photo.id,
                     description = description,
-                    categories = categoriesString,
-                    state = DescriptionState.GENERATED.name,
-                    error = null
+                    thoughts = result.thoughts,
+                    categories = categoriesList.joinToString(","),
+                    state = DescriptionState.GENERATED.name
                 )
             )
         } catch (e: Exception) {
-            if (e is CancellationException) {
-                // Reset state so it can be picked up again
-                dao.upsert(
-                    PhotoDescriptionEntity(
-                        photoId = photo.id,
-                        description = null,
-                        state = DescriptionState.NOT_GENERATED.name,
-                        error = null
-                    )
-                )
-                throw e
-            }
-            Log.e("PhotoRepository", "Description generation failed", e)
             dao.upsert(
                 PhotoDescriptionEntity(
                     photoId = photo.id,
-                    description = null,
-                    state = DescriptionState.ERROR.name,
-                    error = e.localizedMessage ?: "Unknown error"
+                    description = result.text,
+                    thoughts = result.thoughts,
+                    state = DescriptionState.GENERATED.name
                 )
             )
         }
     }
 
-    suspend fun convertToJpeg(uri: Uri, photoId: Long): Uri? = withContext(Dispatchers.IO) {
-        try {
-            val cacheFile = java.io.File(context.cacheDir, "converted_${photoId}.jpg")
-            if (cacheFile.exists()) return@withContext Uri.fromFile(cacheFile)
-
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                val bitmap = android.graphics.BitmapFactory.decodeStream(input)
-                if (bitmap != null) {
-                    cacheFile.outputStream().use { output ->
-                        bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, output)
-                    }
-                    return@withContext Uri.fromFile(cacheFile)
-                }
-            }
-        } catch (e: Exception) {
-            Log.e("PhotoRepository", "HEIC to JPEG conversion failed", e)
+    fun askQuestion(photoId: Long, photoUri: Uri, prompt: String): Flow<String> = flow {
+        askQuestionWithThoughts(photoId, photoUri, prompt).collect { res ->
+            if (!res.isDone) emit(res.text)
         }
-        null
     }
 
-    suspend fun clearDescription(photoId: Long) {
-        dao.upsert(
-            PhotoDescriptionEntity(
-                photoId = photoId,
-                description = null,
-                state = DescriptionState.NOT_GENERATED.name,
-                error = null
-            )
+    fun askQuestionWithThoughts(
+        photoId: Long,
+        photoUri: Uri,
+        prompt: String
+    ): Flow<StreamResult> = flow {
+        val settings = settingsDataStore.settings.first()
+        val processedUri = ensureAiCompatibleUri(photoUri, photoId)
+
+        if (!liteRtLmManager.isReady()) {
+            liteRtLmManager.initialize(settings)
+        }
+        liteRtLmManager.askQuestionStreaming(processedUri, prompt, settings).collect { emit(it) }
+    }
+
+    private suspend fun ensureAiCompatibleUri(uri: Uri, photoId: Long, mimeType: String? = null, displayName: String? = null): Uri {
+        val actualMimeType = mimeType ?: context.contentResolver.getType(uri)
+        val actualDisplayName = displayName ?: uri.lastPathSegment
+        val isHeic = isHeif(uri, actualMimeType, actualDisplayName)
+        return if (isHeic) convertToJpeg(uri, photoId) ?: uri else uri
+    }
+
+    private fun convertToJpeg(uri: Uri, photoId: Long): Uri? {
+        try {
+            val cacheFile = File(context.cacheDir, "converted_${photoId}.jpg")
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val bitmap = android.graphics.BitmapFactory.decodeStream(input)
+                cacheFile.outputStream().use { output ->
+                    bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, output)
+                }
+                return FileProvider.getUriForFile(context, "${context.packageName}.provider", cacheFile)
+            }
+        } catch (e: Exception) {
+            Log.e("PhotoRepository", "HEIC conversion failed", e)
+        }
+        return null
+    }
+
+    private fun isHeif(uri: Uri, mimeType: String?, displayName: String?): Boolean {
+        return mimeType == "image/heif" || mimeType == "image/heic" || 
+               displayName?.endsWith(".heic", true) == true || displayName?.endsWith(".heif", true) == true
+    }
+
+    suspend fun getPhoto(id: Long): Photo? {
+        val photos = getPhotosOnce()
+        return photos.find { it.id == id }
+    }
+
+    suspend fun getPhotoFromUri(uri: Uri): Photo? = withContext(Dispatchers.IO) {
+        // Create a transient photo for external URIs
+        val id = uri.toString().hashCode().toLong()
+        val photo = Photo(
+            id = id,
+            uri = uri,
+            displayName = uri.lastPathSegment ?: "External Photo",
+            dateTaken = System.currentTimeMillis()
         )
+        transientPhotos[id] = photo
+        return@withContext getPhoto(id)
+    }
+
+    fun observePhoto(id: Long): Flow<Photo?> = getPhotos().map { list -> list.find { it.id == id } }
+
+    suspend fun updateFavorite(photoId: Long, isFavorite: Boolean) {
+        dao.updateFavorite(photoId, isFavorite)
+    }
+
+    suspend fun updateSecure(photoId: Long, isSecure: Boolean) = withContext(Dispatchers.IO) {
+        val photo = getPhoto(photoId) ?: return@withContext
+        if (photo.isSecure == isSecure) return@withContext
+
+        val secureDir = File(context.filesDir, "secure_photos").apply { if (!exists()) mkdirs() }
+        
+        if (isSecure) {
+            // Move to secure storage
+            val secureFile = File(secureDir, "${photo.id}_${photo.displayName}")
+            try {
+                context.contentResolver.openInputStream(photo.uri)?.use { input ->
+                    secureFile.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+                
+                // Remove from MediaStore
+                context.contentResolver.delete(photo.uri, null, null)
+                
+                // Update DB
+                val current = dao.getDescription(photoId) ?: PhotoDescriptionEntity(photoId = photoId, description = null, state = DescriptionState.NOT_GENERATED.name)
+                dao.upsert(current.copy(
+                    isSecure = true,
+                    originalUri = photo.uri.toString(),
+                    securePath = secureFile.absolutePath,
+                    displayName = photo.displayName,
+                    dateTaken = photo.dateTaken,
+                    width = photo.width,
+                    height = photo.height,
+                    mimeType = photo.mimeType,
+                    bucketName = photo.bucketName
+                ))
+            } catch (e: Exception) {
+                Log.e("PhotoRepository", "Failed to secure photo", e)
+            }
+        } else {
+            // Restore to public storage
+            val secureFile = photo.uri.path?.let { File(it) }
+            if (secureFile != null && secureFile.exists()) {
+                try {
+                    val values = android.content.ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, photo.displayName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, photo.mimeType)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/PhotoLens")
+                        }
+                    }
+                    
+                    val collection = getMediaStoreCollection(photo.mimeType.startsWith("image"))
+                    val newUri = context.contentResolver.insert(collection, values)
+                    
+                    if (newUri != null) {
+                        context.contentResolver.openOutputStream(newUri)?.use { output ->
+                            secureFile.inputStream().use { input ->
+                                input.copyTo(output)
+                            }
+                        }
+                        secureFile.delete()
+                        
+                        // Update DB
+                        val current = dao.getDescription(photoId) ?: PhotoDescriptionEntity(photoId = photoId, description = null, state = DescriptionState.NOT_GENERATED.name)
+                        dao.upsert(current.copy(
+                            isSecure = false,
+                            originalUri = null,
+                            securePath = null
+                        ))
+                    }
+                } catch (e: Exception) {
+                    Log.e("PhotoRepository", "Failed to unsecure photo", e)
+                }
+            }
+        }
     }
 
     suspend fun saveOcrText(photoId: Long, text: String) {
         dao.updateOcrText(photoId, text)
     }
 
-    private fun isHeif(uri: Uri, mimeType: String?, displayName: String?): Boolean {
-        val uriString = uri.toString().lowercase()
-        return mimeType?.contains("heic", true) == true ||
-                mimeType?.contains("heif", true) == true ||
-                displayName?.endsWith(".heic", true) == true ||
-                displayName?.endsWith(".heif", true) == true ||
-                uriString.contains("heic") ||
-                uriString.contains("heif")
-    }
-
-    fun askQuestion(photoId: Long, photoUri: Uri, prompt: String): Flow<String> = flow {
-        val settings = settingsDataStore.settings.first()
-        
-        // Robust HEIF detection
-        val isHeic = isHeif(photoUri, context.contentResolver.getType(photoUri), photoUri.lastPathSegment)
-
-        val processedUri = if (isHeic) {
-            convertToJpeg(photoUri, photoId) ?: photoUri
-        } else {
-            photoUri
-        }
-
-        if (!liteRtLmManager.isReady()) {
-            liteRtLmManager.initialize(settings)
-        }
-        liteRtLmManager.askQuestionStreaming(
-            processedUri,
-            prompt,
-            settings.temperature,
-            settings.topP,
-            settings.topK
-        ).collect { emit(it) }
-    }
-
-    fun getAlbums(): List<Album> {
-        val albums = mutableMapOf<String, Album>()
-        val projection = arrayOf(
-            MediaStore.Images.Media.BUCKET_ID,
-            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
-            MediaStore.Images.Media._ID
-        )
-        val sortOrder = "${MediaStore.Images.Media.DATE_TAKEN} DESC"
-        context.contentResolver.query(
-            getImageCollection(),
-            projection, null, null, sortOrder
-        )?.use { cursor ->
-            val bucketIdCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_ID)
-            val bucketNameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
-            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-            while (cursor.moveToNext()) {
-                val bucketId = cursor.getLong(bucketIdCol).toString()
-                val name = cursor.getString(bucketNameCol) ?: "Unknown"
-                val id = cursor.getLong(idCol)
-                val uri = ContentUris.withAppendedId(getImageCollection(), id)
-                
-                val album = albums.getOrPut(bucketId) {
-                    Album(
-                        id = bucketId.toLong(),
-                        name = name,
-                        coverUri = uri,
-                        photoCount = 0
-                    )
-                }
-                albums[bucketId] = album.copy(photoCount = album.photoCount + 1)
-            }
-        }
-        return albums.values.toList()
-    }
-
-    suspend fun toggleFavorite(photoId: Long, isFavorite: Boolean) {
-        val entity = dao.getDescription(photoId)
-        if (entity == null) {
-            dao.upsert(
-                PhotoDescriptionEntity(
-                    photoId = photoId,
-                    description = null,
-                    state = DescriptionState.NOT_GENERATED.name,
-                    isFavorite = isFavorite
-                )
-            )
-        } else {
-            dao.updateFavorite(photoId, isFavorite)
-        }
-    }
-
-    suspend fun deletePhotos(ids: List<Long>) = withContext(Dispatchers.IO) {
+    suspend fun deletePhotos(ids: List<Long>) {
         ids.forEach { id ->
+            val photo = getPhoto(id) ?: return@forEach
             try {
-                // Delete from MediaStore
-                val uri = ContentUris.withAppendedId(getImageCollection(), id)
-                context.contentResolver.delete(uri, null, null)
-                // Delete from local DB
+                context.contentResolver.delete(photo.uri, null, null)
                 dao.delete(id)
-                transientPhotos.remove(id)
             } catch (e: Exception) {
-                Log.e("PhotoRepository", "Failed to delete photo $id", e)
+                Log.e("PhotoRepository", "Delete failed for $id", e)
             }
         }
     }
 
-    private fun queryMediaStore(): List<Photo> {
-        val photos = mutableListOf<Photo>()
-        val projection = buildList {
-            add(MediaStore.Images.Media._ID)
-            add(MediaStore.Images.Media.DISPLAY_NAME)
-            add(MediaStore.Images.Media.DATE_TAKEN)
-            add(MediaStore.Images.Media.WIDTH)
-            add(MediaStore.Images.Media.HEIGHT)
-            add(MediaStore.Images.Media.MIME_TYPE)
-            add(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                add(MediaStore.Images.Media.LATITUDE)
-                add(MediaStore.Images.Media.LONGITUDE)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                add(MediaStore.Images.Media.IS_FAVORITE)
-            }
-        }.toTypedArray()
+    fun setVisiblePhotos(ids: List<Long>) {
+        val settings = runBlocking { settingsDataStore.settings.first() }
+        if (settings.autoGenerateDescriptions) {
+            ids.forEach { id -> requestPriorityGeneration(id) }
+        }
+    }
 
-        val sortOrder = "${MediaStore.Images.Media.DATE_TAKEN} DESC"
-        context.contentResolver.query(
-            getImageCollection(),
-            projection, null, null, sortOrder
-        )?.use { cursor ->
-            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-            val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
-            val dateCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
-            val widthCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.WIDTH)
-            val heightCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.HEIGHT)
-            val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.MIME_TYPE)
-            val bucketCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
-            val latCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                cursor.getColumnIndex(MediaStore.Images.Media.LATITUDE) else -1
-            val lonCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
-                cursor.getColumnIndex(MediaStore.Images.Media.LONGITUDE) else -1
-            val favCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
-                cursor.getColumnIndex(MediaStore.Images.Media.IS_FAVORITE) else -1
+    private val generationJobs = mutableMapOf<Long, Job>()
 
-            while (cursor.moveToNext()) {
-                val id = cursor.getLong(idCol)
-                val uri = ContentUris.withAppendedId(getImageCollection(), id)
-                photos.add(
-                    Photo(
-                        id = id,
-                        uri = uri,
-                        displayName = cursor.getString(nameCol) ?: "",
-                        dateTaken = cursor.getLong(dateCol),
-                        width = cursor.getInt(widthCol),
-                        height = cursor.getInt(heightCol),
-                        mimeType = cursor.getString(mimeCol) ?: "",
-                        bucketName = cursor.getString(bucketCol) ?: "",
-                        latitude = if (latCol >= 0) cursor.getDoubleOrNull(latCol) else null,
-                        longitude = if (lonCol >= 0) cursor.getDoubleOrNull(lonCol) else null,
-                        isFavorite = if (favCol >= 0) cursor.getInt(favCol) == 1 else false
+    fun cancelGeneration(photoId: Long) {
+        generationJobs[photoId]?.cancel()
+        generationJobs.remove(photoId)
+        scope.launch {
+            val photo = getPhoto(photoId) ?: return@launch
+            if (photo.descriptionState == DescriptionState.GENERATING) {
+                dao.upsert(
+                    PhotoDescriptionEntity(
+                        photoId = photoId,
+                        description = null,
+                        state = DescriptionState.NOT_GENERATED.name,
+                        categories = null
                     )
                 )
             }
         }
-        return photos
     }
 
-    private fun Cursor.getDoubleOrNull(columnIndex: Int): Double? {
-        return if (isNull(columnIndex)) null else getDouble(columnIndex)
+    suspend fun updateRotation(photoId: Long, rotation: Float) {
+        dao.updateRotation(photoId, rotation)
     }
 
-    private fun getImageCollection(): Uri {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL)
+    fun requestPriorityGeneration(photoId: Long) {
+        if (generationJobs[photoId]?.isActive == true) return
+        generationJobs[photoId] = scope.launch {
+            generateDescription(photoId)
+            generationJobs.remove(photoId)
+        }
+    }
+
+    suspend fun getAlbums(): List<Album> = withContext(Dispatchers.IO) {
+        val photos = getPhotosOnce()
+        val albums = photos.groupBy { it.bucketName }.map { (name, photosInAlbum) ->
+            Album(
+                id = name.hashCode().toLong(),
+                name = name,
+                coverUri = photosInAlbum.firstOrNull()?.uri,
+                photoCount = photosInAlbum.size,
+                isSecure = photosInAlbum.any { it.isSecure }
+            )
+        }.sortedBy { it.name }
+        return@withContext albums
+    }
+
+    fun toggleFavorite(photoId: Long, favorite: Boolean) {
+        scope.launch {
+            dao.updateFavorite(photoId, favorite)
+        }
+    }
+
+    suspend fun moveToAlbum(photoId: Long, targetBucketName: String) = withContext(Dispatchers.IO) {
+        val photo = getPhoto(photoId) ?: return@withContext
+        if (photo.bucketName == targetBucketName) return@withContext
+
+        // If it's a smart category (not a local bucket), we just add it to categories
+        val localAlbums = getAlbums()
+        val isLocalAlbum = localAlbums.any { it.name == targetBucketName }
+
+        if (!isLocalAlbum) {
+            val currentCategories = photo.categories.toMutableList()
+            if (!currentCategories.contains(targetBucketName)) {
+                currentCategories.add(targetBucketName)
+                dao.updateCategories(photoId, currentCategories.joinToString(","))
+            }
         } else {
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            // Real MediaStore Move
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = android.content.ContentValues().apply {
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/$targetBucketName")
+                    }
+                    context.contentResolver.update(photo.uri, values, null, null)
+                } else {
+                    // Pre-Q move involves File.renameTo
+                    Log.d("PhotoRepository", "Pre-Q move not fully implemented for prototype")
+                }
+            } catch (e: Exception) {
+                Log.e("PhotoRepository", "Move failed", e)
+            }
+        }
+    }
+
+    suspend fun copyToAlbum(photoId: Long, targetBucketName: String) = withContext(Dispatchers.IO) {
+        val photo = getPhoto(photoId) ?: return@withContext
+        try {
+            val values = android.content.ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, photo.displayName)
+                put(MediaStore.MediaColumns.MIME_TYPE, photo.mimeType)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/$targetBucketName")
+                }
+            }
+            val collection = getMediaStoreCollection(photo.mimeType.startsWith("image"))
+            val newUri = context.contentResolver.insert(collection, values)
+            if (newUri != null) {
+                context.contentResolver.openInputStream(photo.uri)?.use { input ->
+                    context.contentResolver.openOutputStream(newUri)?.use { output ->
+                        input.copyTo(output)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("PhotoRepository", "Copy failed", e)
+        }
+    }
+
+    suspend fun renameCollection(oldName: String, newName: String) = withContext(Dispatchers.IO) {
+        val photos = getPhotosOnce().filter { it.bucketName == oldName }
+        photos.forEach { photo ->
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = android.content.ContentValues().apply {
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/$newName")
+                    }
+                    context.contentResolver.update(photo.uri, values, null, null)
+                }
+            } catch (e: Exception) {
+                Log.e("PhotoRepository", "Rename move failed for ${photo.id}", e)
+            }
         }
     }
 }

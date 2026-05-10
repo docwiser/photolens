@@ -6,7 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.*
@@ -26,6 +26,9 @@ import com.google.accompanist.permissions.*
 import androidx.lifecycle.lifecycleScope
 import com.photolens.data.local.LiteRtLmManager
 import com.photolens.data.local.SettingsDataStore
+import com.photolens.data.model.AccentColor
+import com.photolens.data.model.AppSettings
+import com.photolens.data.model.AppTheme
 import com.photolens.ui.PhotoLensNavGraph
 import com.photolens.ui.theme.PhotoLensTheme
 import dagger.hilt.android.AndroidEntryPoint
@@ -34,12 +37,13 @@ import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @AndroidEntryPoint
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     @Inject lateinit var liteRtLmManager: LiteRtLmManager
     @Inject lateinit var settingsDataStore: SettingsDataStore
 
     private val _sharedUri = mutableStateOf<Uri?>(null)
+    private val _sharedUris = mutableStateOf<List<Uri>>(emptyList())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -58,9 +62,15 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            PhotoLensTheme {
-                PhotoLensPermissionGate(settingsDataStore, _sharedUri.value) {
+            val settings by settingsDataStore.settings.collectAsState(initial = AppSettings())
+            
+            PhotoLensTheme(
+                appTheme = settings?.theme ?: AppTheme.SYSTEM,
+                accentColor = settings?.accentColor ?: AccentColor.DYNAMIC
+            ) {
+                PhotoLensPermissionGate(settingsDataStore, _sharedUri.value, _sharedUris.value) {
                     _sharedUri.value = null // Clear after navigation
+                    _sharedUris.value = emptyList()
                 }
             }
         }
@@ -74,13 +84,21 @@ class MainActivity : ComponentActivity() {
     private fun handleIntent(intent: Intent) {
         when (intent.action) {
             Intent.ACTION_VIEW -> {
-                intent.data?.let { _sharedUri.value = it }
+                intent.data?.let { _sharedUri.value = com.photolens.util.localizeUri(this, it) }
             }
             Intent.ACTION_SEND -> {
                 if (intent.type?.startsWith("image/") == true) {
                     (intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) ?: 
                      intent.getParcelableExtra<Uri>(Intent.EXTRA_TEXT))?.let { 
-                        _sharedUri.value = it 
+                        _sharedUri.value = com.photolens.util.localizeUri(this, it)
+                    }
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                if (intent.type?.startsWith("image/") == true) {
+                    val uris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                    if (!uris.isNullOrEmpty()) {
+                        _sharedUris.value = uris.map { com.photolens.util.localizeUri(this, it) }
                     }
                 }
             }
@@ -98,6 +116,7 @@ private fun PermissionStatus.isPermanentlyDenied(): Boolean {
 private fun PhotoLensPermissionGate(
     settingsDataStore: SettingsDataStore,
     sharedUri: Uri?,
+    sharedUris: List<Uri>,
     onSharedUriHandled: () -> Unit
 ) {
     val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -124,7 +143,7 @@ private fun PhotoLensPermissionGate(
 
     when {
         permissionState.allPermissionsGranted -> {
-            PhotoLensNavGraph(sharedUri, onSharedUriHandled)
+            PhotoLensNavGraph(sharedUri, sharedUris, onSharedUriHandled)
         }
         else -> {
             val context = LocalContext.current
@@ -197,4 +216,3 @@ private fun PermissionRationaleScreen(
         }
     }
 }
-

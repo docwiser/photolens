@@ -3,9 +3,12 @@ package com.photolens.ui.screens.photo
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.view.WindowManager.LayoutParams as WindowParams
 import androidx.compose.animation.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -27,7 +30,15 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import androidx.compose.animation.core.animate
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.graphicsLayer
+import kotlinx.coroutines.launch
+import java.util.Locale
 import com.photolens.data.model.*
+import com.photolens.ui.components.ReasoningBlock
 import com.photolens.util.*
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -39,12 +50,25 @@ fun PhotoScreen(
     viewModel: PhotoViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var showMoreMenu by remember { mutableStateOf(false) }
     var showDetailsSheet by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showAlbumPicker by remember { mutableStateOf(false) }
 
     val photo = uiState.photo
+
+    // Keep screen awake
+    DisposableEffect(settings.keepScreenAwake) {
+        val window = (context as? android.app.Activity)?.window
+        if (settings.keepScreenAwake) {
+            window?.addFlags(0x00000080) // WindowManager.LayoutParams.FLAG_KEEP_SCREEN_AWAKE
+        }
+        onDispose {
+            window?.clearFlags(0x00000080)
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -53,7 +77,7 @@ fun PhotoScreen(
                     photo = it,
                     isFavorite = it.isFavorite,
                     onBack = onBack,
-                    onShare = { sharePhoto(context, it.uri) },
+                    onShare = { sharePhoto(context, it.uri, settings) },
                     onFavorite = viewModel::toggleFavorite,
                     onRotate = viewModel::rotate,
                     onMore = { showMoreMenu = true }
@@ -102,13 +126,42 @@ fun PhotoScreen(
                         },
                     contentAlignment = Alignment.Center
                 ) {
+                    var scale by remember { mutableFloatStateOf(1f) }
+                    var offset by remember { mutableStateOf(Offset.Zero) }
+                    val state = rememberTransformableState { zoomChange, offsetChange, _ ->
+                        scale *= zoomChange
+                        offset += offsetChange
+                    }
+
+                    // Spring back animation
+                    LaunchedEffect(state.isTransformInProgress) {
+                        if (!state.isTransformInProgress) {
+                            launch {
+                                animate(scale, 1f) { value, _ -> scale = value }
+                            }
+                            launch {
+                                animate(offset.x, 0f) { value, _ -> offset = offset.copy(x = value) }
+                            }
+                            launch {
+                                animate(offset.y, 0f) { value, _ -> offset = offset.copy(y = value) }
+                            }
+                        }
+                    }
+
                     AsyncImage(
                         model = photo.uri,
                         contentDescription = null, // parent Box has the description
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxSize()
-                            .rotate(uiState.rotation)
+                            .graphicsLayer(
+                                scaleX = scale,
+                                scaleY = scale,
+                                translationX = offset.x,
+                                translationY = offset.y,
+                                rotationZ = uiState.rotation
+                            )
+                            .transformable(state = state)
                     )
                 }
 
@@ -121,6 +174,8 @@ fun PhotoScreen(
                         DescriptionPanel(
                             photo = photo,
                             context = context,
+                            settings = settings,
+                            viewModel = viewModel,
                             onGenerate = viewModel::generateDescription,
                             onRegenerate = viewModel::regenerateDescription,
                             onCancel = viewModel::cancelGeneration
@@ -144,62 +199,79 @@ fun PhotoScreen(
                     }
                 }
             }
+// More menu
+if (showMoreMenu) {
+    PhotoMoreMenu(
+        photo = photo,
+        context = context,
+        settings = settings,
+        onDismiss = { showMoreMenu = false },
+        onDetails = { showMoreMenu = false; showDetailsSheet = true },
+        onAsk = { showMoreMenu = false; onAsk(photo.uri.toString()) },
+        onRecogniseText = { showMoreMenu = false; viewModel.recognizeText() },
+        onAddToAlbum = { showMoreMenu = false; showAlbumPicker = true },
+        onDelete = { showMoreMenu = false; showDeleteConfirm = true }
+    )
+}
 
-            // More menu
-            if (showMoreMenu) {
-                PhotoMoreMenu(
-                    photo = photo,
-                    context = context,
-                    onDismiss = { showMoreMenu = false },
-                    onDetails = { showMoreMenu = false; showDetailsSheet = true },
-                    onAsk = { showMoreMenu = false; onAsk(photo.uri.toString()) },
-                    onRecogniseText = { showMoreMenu = false; viewModel.recognizeText() },
-                    onDelete = { showMoreMenu = false; showDeleteConfirm = true }
-                )
-            }
-
-            if (showDeleteConfirm) {
-                AlertDialog(
-                    onDismissRequest = { showDeleteConfirm = false },
-                    title = { Text("Delete Photo?") },
-                    text = { Text("Are you sure you want to delete this photo from your device?") },
-                    confirmButton = {
-                        TextButton(
-                            onClick = {
-                                viewModel.deletePhoto {
-                                    showDeleteConfirm = false
-                                    onBack()
-                                }
-                            }
-                        ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
-                    },
-                    dismissButton = {
-                        TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") }
-                    }
-                )
-            }
-
-            // Details sheet
-            if (showDetailsSheet) {
-                PhotoDetailsSheet(
-                    photo = photo,
-                    onDismiss = { showDetailsSheet = false }
-                )
-            }
-
-            // OCR Bottom Sheet
-            if (uiState.ocrText != null || uiState.isOcrLoading) {
-                OcrBottomSheet(
-                    text = uiState.ocrText,
-                    isLoading = uiState.isOcrLoading,
-                    onDismiss = viewModel::clearOcr,
-                    context = context
-                )
-            }
-        }
+var albums by remember { mutableStateOf<List<Album>>(emptyList()) }
+LaunchedEffect(showAlbumPicker) {
+    if (showAlbumPicker) {
+        albums = viewModel.getAlbums()
     }
 }
 
+if (showAlbumPicker) {
+    AlbumPickerSheet(
+        albums = albums,
+        onDismiss = { showAlbumPicker = false },
+        onAlbumSelected = { album ->
+            viewModel.addToAlbum(album)
+            showAlbumPicker = false
+        }
+    )
+}
+if (showDeleteConfirm) {
+    AlertDialog(
+        onDismissRequest = { showDeleteConfirm = false },
+        title = { Text("Delete Photo?") },
+        text = { Text("Are you sure you want to delete this photo from your device?") },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    viewModel.deletePhoto {
+                        showDeleteConfirm = false
+                        onBack()
+                    }
+                }
+            ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+        },
+        dismissButton = {
+            TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") }
+        }
+    )
+}
+
+// Details sheet
+if (showDetailsSheet) {
+    PhotoDetailsSheet(
+        photo = photo,
+        onDismiss = { showDetailsSheet = false }
+    )
+}
+
+// OCR Bottom Sheet
+if (uiState.ocrText != null || uiState.isOcrLoading) {
+    OcrBottomSheet(
+        text = uiState.ocrText,
+        isLoading = uiState.isOcrLoading,
+        onDismiss = viewModel::clearOcr,
+        context = context
+    )
+}
+}
+}
+}
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PhotoTopBar(
@@ -278,6 +350,8 @@ private fun PhotoTopBar(
 private fun DescriptionPanel(
     photo: Photo,
     context: Context,
+    settings: AppSettings,
+    viewModel: PhotoViewModel,
     onGenerate: () -> Unit,
     onRegenerate: () -> Unit,
     onCancel: () -> Unit
@@ -363,6 +437,14 @@ private fun DescriptionPanel(
                             modifier = Modifier.weight(1f)
                         )
                     }
+
+                    com.photolens.ui.components.ReaderComponent(
+                        text = description,
+                        settings = settings,
+                        ttsManager = viewModel.ttsManager,
+                        onOpenSettings = { /* No-op or navigate */ },
+                        modifier = Modifier.padding(top = 8.dp, start = 28.dp)
+                    )
                     
                     if (photo.categories.isNotEmpty()) {
                         Spacer(Modifier.height(8.dp))
@@ -384,6 +466,14 @@ private fun DescriptionPanel(
                                 }
                             }
                         }
+                    }
+
+                    if (!photo.thoughts.isNullOrEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        ReasoningBlock(
+                            thoughts = photo.thoughts,
+                            modifier = Modifier.padding(start = 28.dp)
+                        )
                     }
 
                     Spacer(Modifier.height(10.dp))
@@ -601,18 +691,26 @@ private fun SimilarPhotoItem(
 private fun PhotoMoreMenu(
     photo: Photo,
     context: Context,
+    settings: AppSettings,
     onDismiss: () -> Unit,
     onDetails: () -> Unit,
     onAsk: () -> Unit,
     onRecogniseText: () -> Unit,
+    onAddToAlbum: () -> Unit,
     onDelete: () -> Unit
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
         Column(Modifier.padding(bottom = 32.dp)) {
             MoreItem(Icons.Default.QuestionAnswer, "Ask about this photo") { onAsk() }
             MoreItem(Icons.Default.ContentCopy, "Copy Image") { onDismiss() }
+            MoreItem(Icons.Default.Share, "Send") {
+                sharePhoto(context, photo.uri, settings)
+                onDismiss()
+            }
             MoreItem(Icons.Default.TextFields, "Recognise Text") { onRecogniseText() }
-            MoreItem(Icons.Default.AddPhotoAlternate, "Add to Album") { onDismiss() }
+            MoreItem(Icons.Default.AddPhotoAlternate, "Add to Album") {
+                onAddToAlbum()
+            }
             MoreItem(Icons.Default.Info, "Details") { onDetails() }
             
             HorizontalDivider(Modifier.padding(vertical = 8.dp), thickness = 0.5.dp)
@@ -768,5 +866,86 @@ private fun OcrBottomSheet(
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AlbumPickerSheet(
+    albums: List<Album>,
+    onDismiss: () -> Unit,
+    onAlbumSelected: (String) -> Unit // Changed to String to handle both existing and new names
+) {
+    var showNewAlbumDialog by remember { mutableStateOf(false) }
+    var newAlbumName by remember { mutableStateOf("") }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(Modifier.padding(bottom = 32.dp)) {
+            Text(
+                "Add to Album",
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.padding(16.dp)
+            )
+            
+            LazyColumn {
+                item {
+                    ListItem(
+                        headlineContent = { Text("Create New Album", color = MaterialTheme.colorScheme.primary) },
+                        leadingContent = { 
+                            Icon(
+                                Icons.Default.CreateNewFolder, 
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            ) 
+                        },
+                        modifier = Modifier.clickable { showNewAlbumDialog = true }
+                    )
+                }
+
+                items(albums) { album ->
+                    ListItem(
+                        headlineContent = { Text(album.name) },
+                        supportingContent = { Text("${album.photoCount} photos") },
+                        leadingContent = {
+                            AsyncImage(
+                                model = album.coverUri,
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.size(40.dp).clip(MaterialTheme.shapes.extraSmall)
+                            )
+                        },
+                        modifier = Modifier.clickable { onAlbumSelected(album.name) }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showNewAlbumDialog) {
+        AlertDialog(
+            onDismissRequest = { showNewAlbumDialog = false },
+            title = { Text("New Album") },
+            text = {
+                OutlinedTextField(
+                    value = newAlbumName,
+                    onValueChange = { newAlbumName = it },
+                    label = { Text("Album Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onAlbumSelected(newAlbumName)
+                        showNewAlbumDialog = false
+                    },
+                    enabled = newAlbumName.isNotBlank()
+                ) { Text("Create") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewAlbumDialog = false }) { Text("Cancel") }
+            }
+        )
     }
 }

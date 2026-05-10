@@ -10,59 +10,57 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
+import com.photolens.data.model.AccentColor
+import com.photolens.data.model.AppTheme
 
 private val DarkColorScheme = darkColorScheme(
     primary = Color(0xFF82B1FF),
     onPrimary = Color(0xFF003258),
-    primaryContainer = Color(0xFF00497D),
-    onPrimaryContainer = Color(0xFFD1E4FF),
-    secondary = Color(0xFFBBC7DB),
-    onSecondary = Color(0xFF263141),
-    secondaryContainer = Color(0xFF3C4758),
-    onSecondaryContainer = Color(0xFFD7E3F7),
     surface = Color(0xFF0F1923),
-    onSurface = Color(0xFFE1E2E8),
-    surfaceVariant = Color(0xFF1E2A36),
-    onSurfaceVariant = Color(0xFFC1C7D0),
-    background = Color(0xFF0F1923),
-    onBackground = Color(0xFFE1E2E8)
+    background = Color(0xFF0F1923)
+)
+
+private val AmoleColorScheme = darkColorScheme(
+    primary = Color(0xFF82B1FF),
+    onPrimary = Color(0xFF003258),
+    surface = Color(0xFF000000),
+    background = Color(0xFF000000)
 )
 
 private val LightColorScheme = lightColorScheme(
     primary = Color(0xFF005FAF),
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFD1E4FF),
-    onPrimaryContainer = Color(0xFF001D36),
-    secondary = Color(0xFF535F70),
-    onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFD7E3F7),
-    onSecondaryContainer = Color(0xFF101C2B),
     surface = Color(0xFFFAFCFF),
-    onSurface = Color(0xFF1A1C1E),
-    surfaceVariant = Color(0xFFDFE2EB),
-    onSurfaceVariant = Color(0xFF42474E),
-    background = Color(0xFFFAFCFF),
-    onBackground = Color(0xFF1A1C1E)
+    background = Color(0xFFFAFCFF)
 )
 
 @Composable
 fun PhotoLensTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
+    appTheme: AppTheme = AppTheme.SYSTEM,
+    accentColor: AccentColor = AccentColor.DYNAMIC,
     content: @Composable () -> Unit
 ) {
+    val darkTheme = when (appTheme) {
+        AppTheme.SYSTEM -> isSystemInDarkTheme()
+        AppTheme.LIGHT -> false
+        AppTheme.DARK, AppTheme.AMOLED -> true
+    }
+
+    val dynamicColor = accentColor == AccentColor.DYNAMIC
+
     val colorScheme = when {
         dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-            val view = LocalView.current
-            if (!view.isInEditMode) {
-                if (darkTheme) dynamicDarkColorScheme(view.context)
-                else dynamicLightColorScheme(view.context)
-            } else {
-                if (darkTheme) DarkColorScheme else LightColorScheme
-            }
+            val context = LocalView.current.context
+            if (darkTheme) {
+                val base = dynamicDarkColorScheme(context)
+                if (appTheme == AppTheme.AMOLED) base.copy(surface = Color.Black, background = Color.Black) else base
+            } else dynamicLightColorScheme(context)
         }
-        darkTheme -> DarkColorScheme
-        else -> LightColorScheme
+        darkTheme -> {
+            val base = if (appTheme == AppTheme.AMOLED) AmoleColorScheme else DarkColorScheme
+            applyAccent(base, accentColor, darkTheme)
+        }
+        else -> applyAccent(LightColorScheme, accentColor, darkTheme)
     }
 
     val view = LocalView.current
@@ -70,7 +68,9 @@ fun PhotoLensTheme(
         SideEffect {
             val window = (view.context as Activity).window
             window.statusBarColor = colorScheme.background.toArgb()
+            window.navigationBarColor = colorScheme.background.toArgb()
             WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = !darkTheme
+            WindowCompat.getInsetsController(window, view).isAppearanceLightNavigationBars = !darkTheme
         }
     }
 
@@ -79,4 +79,21 @@ fun PhotoLensTheme(
         typography = Typography(),
         content = content
     )
+}
+
+private fun applyAccent(base: ColorScheme, accent: AccentColor, isDark: Boolean): ColorScheme {
+    val color = when(accent) {
+        AccentColor.BLUE -> Color(0xFF2196F3)
+        AccentColor.GREEN -> Color(0xFF4CAF50)
+        AccentColor.PURPLE -> Color(0xFF9C27B0)
+        AccentColor.ORANGE -> Color(0xFFFF9800)
+        AccentColor.RED -> Color(0xFFF44336)
+        AccentColor.DYNAMIC -> base.primary // Should not reach here
+    }
+    
+    return if (isDark) {
+        base.copy(primary = color, onPrimaryContainer = color.copy(alpha = 0.2f))
+    } else {
+        base.copy(primary = color, primaryContainer = color.copy(alpha = 0.1f))
+    }
 }

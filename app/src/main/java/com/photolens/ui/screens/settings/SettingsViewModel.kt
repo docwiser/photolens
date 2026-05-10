@@ -3,47 +3,132 @@ package com.photolens.ui.screens.settings
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.photolens.data.local.SettingsDataStore
-import com.photolens.data.model.AppSettings
-import com.photolens.data.model.ViewMode
+import com.photolens.data.model.*
+import com.photolens.util.TtsManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import java.util.Locale
 import javax.inject.Inject
 
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
-    private val settingsDataStore: SettingsDataStore
+    private val settingsDataStore: SettingsDataStore,
+    private val ttsManager: TtsManager
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = settingsDataStore.settings
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
 
+    val availableEngines = flow {
+        emit(ttsManager.getEngines())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val availableLanguages = settings
+        .map { it.ttsEngine }
+        .distinctUntilChanged()
+        .flatMapLatest { engine ->
+            flow { emit(ttsManager.getLanguagesForEngine(engine)) }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    val availableVoices = settings
+        .map { it.ttsLanguage to it.ttsEngine }
+        .distinctUntilChanged()
+        .flatMapLatest { (lang, _) ->
+            flow {
+                val locale = try { Locale.forLanguageTag(lang) } catch (e: Exception) { Locale.US }
+                emit(ttsManager.getVoicesForLanguage(locale))
+            }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    fun testTts() {
+        viewModelScope.launch {
+            ttsManager.speak("This is a test of the PhotoLens text to speech engine. Everything seems to be working correctly.")
+        }
+    }
+
+    private fun updateSettings(newSettings: AppSettings) {
+        viewModelScope.launch {
+            settingsDataStore.updateSettings(newSettings)
+        }
+    }
+
+    // Gallery
+    fun setViewMode(viewMode: ViewMode) = updateSettings(settings.value.copy(viewMode = viewMode))
     fun toggleViewMode() {
-        viewModelScope.launch {
-            val current = settings.value
-            settingsDataStore.updateSettings(
-                current.copy(
-                    viewMode = if (current.viewMode == ViewMode.GRID) ViewMode.LIST else ViewMode.GRID
-                )
-            )
-        }
+        val current = settings.value.viewMode
+        setViewMode(if (current == ViewMode.GRID) ViewMode.LIST else ViewMode.GRID)
     }
+    fun setGridColumns(columns: Int) = updateSettings(settings.value.copy(gridColumns = columns))
+    fun setShowDescriptionInGallery(enabled: Boolean) = updateSettings(settings.value.copy(showDescriptionInGallery = enabled))
+    fun setAutoRefreshCollections(enabled: Boolean) = updateSettings(settings.value.copy(autoRefreshCollections = enabled))
+    fun setConvertHeifToJpeg(enabled: Boolean) = updateSettings(settings.value.copy(convertHeifToJpeg = enabled))
+    fun setTheme(theme: AppTheme) = updateSettings(settings.value.copy(theme = theme))
+    fun setAccentColor(accent: AccentColor) = updateSettings(settings.value.copy(accentColor = accent))
+    fun setStartupScreen(screen: StartupScreen) = updateSettings(settings.value.copy(startupScreen = screen))
+    fun setKeepScreenAwake(enabled: Boolean) = updateSettings(settings.value.copy(keepScreenAwake = enabled))
+    fun setSortOption(option: SortOption) = updateSettings(settings.value.copy(sortOption = option))
+    fun setGroupSimilar(enabled: Boolean) = updateSettings(settings.value.copy(groupSimilar = enabled))
+    fun setStackBurst(enabled: Boolean) = updateSettings(settings.value.copy(stackBurst = enabled))
+    fun setShowScreenshots(enabled: Boolean) = updateSettings(settings.value.copy(showScreenshots = enabled))
+    fun setShowHiddenFiles(enabled: Boolean) = updateSettings(settings.value.copy(showHiddenFiles = enabled))
+    fun setShowRawPhotos(enabled: Boolean) = updateSettings(settings.value.copy(showRawPhotos = enabled))
+    fun setShowVideos(enabled: Boolean) = updateSettings(settings.value.copy(showVideos = enabled))
 
-    fun setGridColumns(columns: Int) {
-        viewModelScope.launch {
-            settingsDataStore.updateSettings(settings.value.copy(gridColumns = columns))
-        }
-    }
+    // AI
+    fun setBackend(backend: Backend) = updateSettings(settings.value.copy(aiBackend = backend))
+    fun setCurrentModel(modelId: String) = updateSettings(settings.value.copy(currentModelId = modelId))
+    fun setResponseMode(mode: ResponseMode) = updateSettings(settings.value.copy(responseMode = mode))
+    fun setThinkingBudget(budget: Int) = updateSettings(settings.value.copy(thinkingBudget = budget))
+    fun setResponseLanguage(lang: String) = updateSettings(settings.value.copy(responseLanguage = lang))
+    fun setResponseLength(length: ResponseLength) = updateSettings(settings.value.copy(responseLength = length))
+    fun setEnableStreaming(enabled: Boolean) = updateSettings(settings.value.copy(enableStreaming = enabled))
+    fun setAutoGenerateDescriptions(enabled: Boolean) = updateSettings(settings.value.copy(autoGenerateDescriptions = enabled))
+    fun setTemperature(value: Float) = updateSettings(settings.value.copy(temperature = value))
+    fun setTopP(value: Float) = updateSettings(settings.value.copy(topP = value))
+    fun setTopK(value: Int) = updateSettings(settings.value.copy(topK = value))
 
-    fun setShowDescriptionInGallery(enabled: Boolean) {
-        viewModelScope.launch {
-            settingsDataStore.updateSettings(settings.value.copy(showDescriptionInGallery = enabled))
-        }
-    }
+    // Sound
+    fun setPlayLoopDuringGeneration(enabled: Boolean) = updateSettings(settings.value.copy(playLoopDuringGeneration = enabled))
+    fun setPlaySoundOnGenerated(enabled: Boolean) = updateSettings(settings.value.copy(playSoundOnGenerated = enabled))
+    fun setPlaySoundOnReply(enabled: Boolean) = updateSettings(settings.value.copy(playSoundOnReply = enabled))
+    fun setPlaySoundOnDelete(enabled: Boolean) = updateSettings(settings.value.copy(playSoundOnDelete = enabled))
+    fun setEnableHapticFeedback(enabled: Boolean) = updateSettings(settings.value.copy(enableHapticFeedback = enabled))
+    fun setHapticSensitivity(value: Float) = updateSettings(settings.value.copy(hapticSensitivity = value))
 
-    fun setAutoGenerateDescriptions(enabled: Boolean) {
-        viewModelScope.launch {
-            settingsDataStore.updateSettings(settings.value.copy(autoGenerateDescriptions = enabled))
-        }
+    // Secure Sharing
+    fun setRemoveLocationOnShare(enabled: Boolean) = updateSettings(settings.value.copy(removeLocationOnShare = enabled))
+    fun setRemoveMetadataOnShare(enabled: Boolean) = updateSettings(settings.value.copy(removeMetadataOnShare = enabled))
+
+    // Security
+    fun setEnableSecureCollections(enabled: Boolean) = updateSettings(settings.value.copy(enableSecureCollections = enabled))
+    fun setShowSecureCollectionsInList(enabled: Boolean) = updateSettings(settings.value.copy(showSecureCollectionsInList = enabled))
+    fun setEncryptionMode(mode: EncryptionMode) = updateSettings(settings.value.copy(encryptionMode = mode))
+    fun setCustomPassword(password: String?) = updateSettings(settings.value.copy(customPassword = password))
+
+    // TTS
+    fun setTtsEngine(engine: String?) {
+        updateSettings(settings.value.copy(
+            ttsEngine = engine,
+            ttsLanguage = "en-US", // Reset dependents
+            ttsVoice = null
+        ))
     }
+    fun setTtsLanguage(lang: String) {
+        updateSettings(settings.value.copy(
+            ttsLanguage = lang,
+            ttsVoice = null // Reset dependents
+        ))
+    }
+    fun setTtsPitch(pitch: Float) = updateSettings(settings.value.copy(ttsPitch = pitch))
+    fun setTtsRate(rate: Float) = updateSettings(settings.value.copy(ttsRate = rate))
+    fun setTtsVoice(voice: String?) = updateSettings(settings.value.copy(ttsVoice = voice))
+
+    // Reader
+    fun setReadMode(mode: ReadMode) = updateSettings(settings.value.copy(readMode = mode))
+    fun setAutoplayOnLoad(enabled: Boolean) = updateSettings(settings.value.copy(autoplayOnLoad = enabled))
+    fun setStopOnBackground(enabled: Boolean) = updateSettings(settings.value.copy(stopOnBackground = enabled))
+    fun setCharChunkSize(size: Int) = updateSettings(settings.value.copy(charChunkSize = size))
 }
