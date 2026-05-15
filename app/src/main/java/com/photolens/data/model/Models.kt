@@ -5,9 +5,9 @@ import android.net.Uri
 data class Photo(
     val id: Long,
     val uri: Uri,
-    val originalUri: Uri? = null, // Store original MediaStore URI if moved to private storage
+    val originalUri: Uri? = null,
     val displayName: String,
-    val dateTaken: Long, // milliseconds
+    val dateTaken: Long,
     val latitude: Double? = null,
     val longitude: Double? = null,
     val width: Int = 0,
@@ -25,12 +25,7 @@ data class Photo(
     val isSecure: Boolean = false
 )
 
-enum class DescriptionState {
-    NOT_GENERATED,
-    GENERATING,
-    GENERATED,
-    ERROR
-}
+enum class DescriptionState { NOT_GENERATED, GENERATING, GENERATED, ERROR }
 
 data class Album(
     val id: Long,
@@ -53,9 +48,7 @@ enum class SortOption {
     FILE_NAME_ASC, FILE_NAME_DESC,
     FILE_SIZE_DESC, FILE_SIZE_ASC
 }
-
 enum class EncryptionMode { BIOMETRIC, CUSTOM }
-
 enum class ReadMode { CHARACTERS, WORDS, SENTENCES, PARAGRAPHS, LINES }
 
 data class AppSettings(
@@ -118,7 +111,12 @@ data class AppSettings(
     val enableSecureCollections: Boolean = true,
     val showSecureCollectionsInList: Boolean = true,
     val encryptionMode: EncryptionMode = EncryptionMode.BIOMETRIC,
-    val customPassword: String? = null,
+    // FIX: Plaintext customPassword replaced with hash + salt.
+    // The raw password string is NEVER stored in AppSettings or DataStore.
+    // SettingsViewModel.setCustomPassword(plaintext) calls PasswordHasher.hash()
+    // and stores only the derived values here.
+    val customPasswordHash: String? = null,
+    val customPasswordSalt: String? = null,
 
     // TTS
     val ttsEngine: String? = null,
@@ -127,21 +125,19 @@ data class AppSettings(
     val ttsRate: Float = 1.0f,
     val ttsVoice: String? = null,
 
-    // Reader settings
+    // Reader
     val readMode: ReadMode = ReadMode.LINES,
     val autoplayOnLoad: Boolean = true,
     val stopOnBackground: Boolean = true,
     val charChunkSize: Int = 1,
 
     val hasRequestedPermissions: Boolean = false
-)
-
-enum class ModelDownloadStatus {
-    NOT_DOWNLOADED,
-    DOWNLOADING,
-    DOWNLOADED,
-    ERROR
+) {
+    /** True if a vault password has been set. */
+    val hasCustomPassword: Boolean get() = customPasswordHash != null && customPasswordSalt != null
 }
+
+enum class ModelDownloadStatus { NOT_DOWNLOADED, DOWNLOADING, DOWNLOADED, ERROR }
 
 data class JsonModel(
     val id: String,
@@ -153,8 +149,8 @@ data class JsonModel(
     val description: String,
     val visionSupport: Boolean,
     val toolCall: Boolean,
-    val memoryMinRequired: Int, // MB
-    val memoryRecommended: Int, // MB
+    val memoryMinRequired: Int,
+    val memoryRecommended: Int,
     val preferredBackend: String,
     val filename: String,
     val adapter: String

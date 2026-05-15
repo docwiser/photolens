@@ -19,7 +19,8 @@ import android.content.Intent
 import androidx.compose.ui.platform.LocalContext
 import com.photolens.R
 import com.photolens.ui.screens.list.ListScreen
-import com.photolens.ui.screens.markdown.MarkdownScreen
+
+// FIX: Removed duplicate import of MarkdownScreen that caused a compile error.
 
 @Composable
 fun PhotoLensNavGraph(
@@ -30,7 +31,6 @@ fun PhotoLensNavGraph(
     val navController = rememberNavController()
     val context = LocalContext.current
 
-    // Handle incoming shared URI
     LaunchedEffect(sharedUri, sharedUris) {
         if (sharedUri != null) {
             navController.navigate(Screen.Photo.createRoute(uri = sharedUri.toString()))

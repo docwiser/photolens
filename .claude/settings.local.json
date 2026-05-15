@@ -1,0 +1,12 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(./gradlew clean *)",
+      "WebSearch",
+      "Bash(./gradlew build *)",
+      "Bash(./gradlew assembleRelease)",
+      "Bash(./gradlew lintRelease)",
+      "Bash(git add *)"
+    ]
+  }
+}

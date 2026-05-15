@@ -20,45 +20,64 @@ class VoiceToTextParser @Inject constructor(
     private val _state = MutableStateFlow(VoiceToTextParserState())
     val state = _state.asStateFlow()
 
-    private val recognizer: SpeechRecognizer = SpeechRecognizer.createSpeechRecognizer(app)
+    // FIX: Keep a nullable reference so we can destroy and recreate the recognizer safely.
+    // SpeechRecognizer is tied to the thread it is created on and must be destroyed when
+    // no longer needed. Previously it was created once and never destroyed, which causes
+    // a leaked listener and potential ANRs on devices that enforce a single active recognizer.
+    private var recognizer: SpeechRecognizer? = null
+
+    private fun getOrCreateRecognizer(): SpeechRecognizer {
+        return recognizer ?: SpeechRecognizer.createSpeechRecognizer(app).also {
+            it.setRecognitionListener(this)
+            recognizer = it
+        }
+    }
 
     fun startListening(languageCode: String = "en-US") {
         _state.update { VoiceToTextParserState(isSpeaking = true) }
 
         if (!SpeechRecognizer.isRecognitionAvailable(app)) {
-            _state.update {
-                it.copy(
-                    error = "Speech recognition is not available"
-                )
-            }
+            _state.update { it.copy(error = "Speech recognition is not available") }
             return
         }
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(
-                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
-            )
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
             putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageCode)
         }
 
-        recognizer.setRecognitionListener(this)
-        recognizer.startListening(intent)
+        getOrCreateRecognizer().startListening(intent)
     }
 
     fun stopListening() {
         _state.update { it.copy(isSpeaking = false) }
-        recognizer.stopListening()
+        recognizer?.stopListening()
     }
+
+    /**
+     * FIX: Destroy the underlying SpeechRecognizer. Call this from a DisposableEffect
+     * in AskScreen so the native recognizer is released when the composable leaves
+     * the composition (e.g. back-press, process recreation).
+     *
+     * Example usage in AskScreen:
+     *   DisposableEffect(Unit) {
+     *       onDispose { viewModel.destroyVoiceParser() }
+     *   }
+     */
+    fun destroy() {
+        recognizer?.destroy()
+        recognizer = null
+        _state.update { VoiceToTextParserState() }
+    }
+
+    // --- RecognitionListener callbacks ---
 
     override fun onReadyForSpeech(params: Bundle?) {
         _state.update { it.copy(error = null) }
     }
 
     override fun onBeginningOfSpeech() = Unit
-
     override fun onRmsChanged(rmsdB: Float) = Unit
-
     override fun onBufferReceived(buffer: ByteArray?) = Unit
 
     override fun onEndOfSpeech() {
@@ -66,32 +85,17 @@ class VoiceToTextParser @Inject constructor(
     }
 
     override fun onError(error: Int) {
-        if (error == SpeechRecognizer.ERROR_CLIENT) {
-            return
-        }
-        _state.update {
-            it.copy(
-                error = "Error: $error",
-                isSpeaking = false
-            )
-        }
+        if (error == SpeechRecognizer.ERROR_CLIENT) return
+        _state.update { it.copy(error = "Error: $error", isSpeaking = false) }
     }
 
     override fun onResults(results: Bundle?) {
-        results
-            ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+        results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.getOrNull(0)
-            ?.let { result ->
-                _state.update {
-                    it.copy(
-                        spokenText = result
-                    )
-                }
-            }
+            ?.let { result -> _state.update { it.copy(spokenText = result) } }
     }
 
     override fun onPartialResults(partialResults: Bundle?) = Unit
-
     override fun onEvent(eventType: Int, params: Bundle?) = Unit
 }
 

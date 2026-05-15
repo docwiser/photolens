@@ -67,6 +67,7 @@ class SettingsDataStore @Inject constructor(
         val TEMPERATURE = floatPreferencesKey("temperature")
         val TOP_P = floatPreferencesKey("top_p")
         val TOP_K = intPreferencesKey("top_k")
+        val PROVIDE_TECHNICAL_DETAILS = booleanPreferencesKey("provide_technical_details")
 
         // Sound & Vibration
         val PLAY_LOOP_DURING_GENERATION = booleanPreferencesKey("play_loop_during_generation")
@@ -84,7 +85,12 @@ class SettingsDataStore @Inject constructor(
         val ENABLE_SECURE_COLLECTIONS = booleanPreferencesKey("enable_secure_collections")
         val SHOW_SECURE_COLLECTIONS_IN_LIST = booleanPreferencesKey("show_secure_collections_in_list")
         val ENCRYPTION_MODE = stringPreferencesKey("encryption_mode")
-        val CUSTOM_PASSWORD = stringPreferencesKey("custom_password")
+        // FIX: Plaintext password replaced with separate hash + salt keys.
+        // The raw password is NEVER written to disk. PasswordHasher.hash() is called
+        // before updateSettings() so AppSettings.customPasswordHash/Salt hold the
+        // derived values, not the original string.
+        val CUSTOM_PASSWORD_HASH = stringPreferencesKey("custom_password_hash")
+        val CUSTOM_PASSWORD_SALT = stringPreferencesKey("custom_password_salt")
 
         // TTS
         val TTS_ENGINE = stringPreferencesKey("tts_engine")
@@ -100,6 +106,15 @@ class SettingsDataStore @Inject constructor(
         val CHAR_CHUNK_SIZE = intPreferencesKey("char_chunk_size")
 
         val PERMISSION_REQUESTED = booleanPreferencesKey("permission_requested")
+        val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+    }
+
+    val onboardingCompleted: Flow<Boolean> = context.dataStore.data
+        .catch { emit(emptyPreferences()) }
+        .map { prefs -> prefs[Keys.ONBOARDING_COMPLETED] ?: false }
+
+    suspend fun markOnboardingCompleted() {
+        context.dataStore.edit { prefs -> prefs[Keys.ONBOARDING_COMPLETED] = true }
     }
 
     val settings: Flow<AppSettings> = context.dataStore.data
@@ -144,6 +159,7 @@ class SettingsDataStore @Inject constructor(
                 temperature = prefs[Keys.TEMPERATURE] ?: 0.8f,
                 topP = prefs[Keys.TOP_P] ?: 0.95f,
                 topK = prefs[Keys.TOP_K] ?: 10,
+                provideTechnicalDetails = prefs[Keys.PROVIDE_TECHNICAL_DETAILS] ?: true,
 
                 playLoopDuringGeneration = prefs[Keys.PLAY_LOOP_DURING_GENERATION] ?: true,
                 playSoundOnGenerated = prefs[Keys.PLAY_SOUND_ON_GENERATED] ?: true,
@@ -158,7 +174,9 @@ class SettingsDataStore @Inject constructor(
                 enableSecureCollections = prefs[Keys.ENABLE_SECURE_COLLECTIONS] ?: true,
                 showSecureCollectionsInList = prefs[Keys.SHOW_SECURE_COLLECTIONS_IN_LIST] ?: true,
                 encryptionMode = EncryptionMode.valueOf(prefs[Keys.ENCRYPTION_MODE] ?: EncryptionMode.BIOMETRIC.name),
-                customPassword = prefs[Keys.CUSTOM_PASSWORD],
+                // FIX: Read hash and salt, never the plaintext password.
+                customPasswordHash = prefs[Keys.CUSTOM_PASSWORD_HASH],
+                customPasswordSalt = prefs[Keys.CUSTOM_PASSWORD_SALT],
 
                 ttsEngine = prefs[Keys.TTS_ENGINE],
                 ttsLanguage = prefs[Keys.TTS_LANGUAGE] ?: "en-US",
@@ -215,6 +233,7 @@ class SettingsDataStore @Inject constructor(
             prefs[Keys.TEMPERATURE] = settings.temperature
             prefs[Keys.TOP_P] = settings.topP
             prefs[Keys.TOP_K] = settings.topK
+            prefs[Keys.PROVIDE_TECHNICAL_DETAILS] = settings.provideTechnicalDetails
 
             prefs[Keys.PLAY_LOOP_DURING_GENERATION] = settings.playLoopDuringGeneration
             prefs[Keys.PLAY_SOUND_ON_GENERATED] = settings.playSoundOnGenerated
@@ -229,7 +248,11 @@ class SettingsDataStore @Inject constructor(
             prefs[Keys.ENABLE_SECURE_COLLECTIONS] = settings.enableSecureCollections
             prefs[Keys.SHOW_SECURE_COLLECTIONS_IN_LIST] = settings.showSecureCollectionsInList
             prefs[Keys.ENCRYPTION_MODE] = settings.encryptionMode.name
-            settings.customPassword?.let { prefs[Keys.CUSTOM_PASSWORD] = it } ?: prefs.remove(Keys.CUSTOM_PASSWORD)
+            // FIX: Store hash and salt only — never the plaintext password.
+            settings.customPasswordHash?.let { prefs[Keys.CUSTOM_PASSWORD_HASH] = it }
+                ?: prefs.remove(Keys.CUSTOM_PASSWORD_HASH)
+            settings.customPasswordSalt?.let { prefs[Keys.CUSTOM_PASSWORD_SALT] = it }
+                ?: prefs.remove(Keys.CUSTOM_PASSWORD_SALT)
 
             settings.ttsEngine?.let { prefs[Keys.TTS_ENGINE] = it } ?: prefs.remove(Keys.TTS_ENGINE)
             prefs[Keys.TTS_LANGUAGE] = settings.ttsLanguage
@@ -247,8 +270,6 @@ class SettingsDataStore @Inject constructor(
     }
 
     suspend fun markPermissionRequested() {
-        context.dataStore.edit { prefs ->
-            prefs[Keys.PERMISSION_REQUESTED] = true
-        }
+        context.dataStore.edit { prefs -> prefs[Keys.PERMISSION_REQUESTED] = true }
     }
 }

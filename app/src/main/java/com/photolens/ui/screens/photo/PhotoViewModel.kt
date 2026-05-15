@@ -20,6 +20,8 @@ data class PhotoUiState(
     val photo: Photo? = null,
     val isLoading: Boolean = true,
     val showDetails: Boolean = false,
+    // FIX: Initialise rotation to 0f; it will be overwritten with the stored value as
+    // soon as loadPhoto() resolves — see the photo.rotation copy below.
     val rotation: Float = 0f,
     val isOcrLoading: Boolean = false,
     val ocrText: String? = null,
@@ -59,9 +61,12 @@ class PhotoViewModel @Inject constructor(
                 }
                 else -> null
             }
-            
-            _uiState.update { it.copy(photo = photo, isLoading = false) }
-            
+
+            // FIX: Copy photo.rotation into uiState.rotation on first load so the stored
+            // rotation is actually applied to the image. Previously the state started at 0f
+            // and was never updated from the DB value, so rotations were silently discarded.
+            _uiState.update { it.copy(photo = photo, isLoading = false, rotation = photo?.rotation ?: 0f) }
+
             if (photo != null) {
                 loadSimilarPhotos(photo)
                 val currentSettings = settings.value
@@ -79,7 +84,11 @@ class PhotoViewModel @Inject constructor(
             photoRepository.observePhoto(idToObserve)
                 .collect { updatedPhoto ->
                     if (updatedPhoto != null) {
-                        _uiState.update { it.copy(photo = updatedPhoto) }
+                        // Keep the live rotation in sync but don't overwrite a pending
+                        // in-memory rotation that hasn't been flushed to DB yet.
+                        _uiState.update { state ->
+                            state.copy(photo = updatedPhoto)
+                        }
                     }
                 }
         }
@@ -101,7 +110,7 @@ class PhotoViewModel @Inject constructor(
         viewModelScope.launch {
             soundManager.startProcessingLoop()
             photoRepository.generateDescription(photo.id)
-            
+
             photoRepository.observePhoto(photo.id).collect { updated ->
                 if (updated?.descriptionState == DescriptionState.GENERATED) {
                     soundManager.stopProcessingLoop()
@@ -143,16 +152,17 @@ class PhotoViewModel @Inject constructor(
 
     fun rotate() {
         val photo = _uiState.value.photo ?: return
-        val newRotation = (photo.rotation + 90f) % 360f
+        val newRotation = (_uiState.value.rotation + 90f) % 360f
+        // FIX: Use uiState.rotation (the live in-memory value) as the base, not photo.rotation
+        // (the last-flushed DB value). This prevents double-rotation bugs when the user taps
+        // rotate quickly before the DB write round-trips back through the observer.
         _uiState.update { it.copy(rotation = newRotation) }
         viewModelScope.launch {
             photoRepository.updateRotation(photo.id, newRotation)
         }
     }
 
-    suspend fun getAlbums(): List<Album> {
-        return photoRepository.getAlbums()
-    }
+    suspend fun getAlbums(): List<Album> = photoRepository.getAlbums()
 
     fun addToAlbum(albumName: String) {
         val photo = _uiState.value.photo ?: return
@@ -163,9 +173,9 @@ class PhotoViewModel @Inject constructor(
 
     fun recognizeText() {
         val photo = _uiState.value.photo ?: return
-        _uiState.update { it.copy(isOcrLoading = true) }
+        _uiState.update { it.copy(isOcrLoading = true, ocrText = null) }
         viewModelScope.launch {
-            photoRepository.askQuestion(photo.id, photo.uri, "Perform OCR and return all text found in the image.")
+            photoRepository.recognizeText(photo.id, photo.uri)
                 .catch { e ->
                     _uiState.update { it.copy(ocrText = "Error: ${e.localizedMessage}", isOcrLoading = false) }
                 }

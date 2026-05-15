@@ -59,7 +59,7 @@ fun ListScreen(
                     IconButton(onClick = viewModel::toggleViewMode) {
                         Icon(
                             if (settings.viewMode == ViewMode.GRID) Icons.Default.ViewList else Icons.Default.GridView,
-                            contentDescription = "Switch view"
+                            contentDescription = if (settings.viewMode == ViewMode.GRID) "Switch to List view" else "Switch to Grid view"
                         )
                     }
                     IconButton(onClick = { showMoreMenu = true }) {

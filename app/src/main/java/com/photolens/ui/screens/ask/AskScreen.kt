@@ -36,9 +36,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.CollectionInfo
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.collectionInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -73,29 +75,29 @@ fun AskScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var showMenu by remember { mutableStateOf(false) }
-    
+
     val permissionState = rememberPermissionState(Manifest.permission.RECORD_AUDIO)
     var showPermissionSheet by remember { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState()
 
     var showNewPhotoSheet by remember { mutableStateOf(false) }
     var tempPhotoUri by remember { mutableStateOf<Uri?>(null) }
-    
+
+    // FIX: Destroy the SpeechRecognizer when this composable leaves composition.
+    // Previously the native recognizer was never destroyed, leaking an active
+    // RecognitionListener after back-navigation or Activity recreation.
+    DisposableEffect(Unit) {
+        onDispose { viewModel.destroyVoiceParser() }
+    }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
-    ) { uri: Uri? ->
-        uri?.let { viewModel.addPhoto(it) }
-    }
+    ) { uri: Uri? -> uri?.let { viewModel.addPhoto(it) } }
 
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
-    ) { success ->
-        if (success) {
-            tempPhotoUri?.let { viewModel.addPhoto(it) }
-        }
-    }
+    ) { success -> if (success) tempPhotoUri?.let { viewModel.addPhoto(it) } }
 
-    // Auto-scroll to bottom when messages change or streaming happens
     val lastMessageContent = uiState.messages.lastOrNull()?.content
     val messagesSize = uiState.messages.size
     LaunchedEffect(messagesSize, lastMessageContent) {
@@ -124,10 +126,7 @@ fun AskScreen(
                     IconButton(onClick = { showMenu = true }) {
                         Icon(Icons.Default.MoreVert, contentDescription = "More options")
                     }
-                    DropdownMenu(
-                        expanded = showMenu,
-                        onDismissRequest = { showMenu = false }
-                    ) {
+                    DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
                         DropdownMenuItem(
                             text = { Text("Copy all messages") },
                             onClick = {
@@ -140,35 +139,23 @@ fun AskScreen(
                         )
                         DropdownMenuItem(
                             text = { Text("Clear messages") },
-                            onClick = {
-                                showMenu = false
-                                viewModel.clearMessages()
-                            },
+                            onClick = { showMenu = false; viewModel.clearMessages() },
                             leadingIcon = { Icon(Icons.Default.DeleteSweep, contentDescription = null) }
                         )
                         DropdownMenuItem(
                             text = { Text("Export chat") },
-                            onClick = {
-                                showMenu = false
-                                shareText(context, viewModel.exportChat())
-                            },
+                            onClick = { showMenu = false; shareText(context, viewModel.exportChat()) },
                             leadingIcon = { Icon(Icons.Default.Share, contentDescription = null) }
                         )
                         HorizontalDivider()
                         DropdownMenuItem(
                             text = { Text("About") },
-                            onClick = {
-                                showMenu = false
-                                onNavigate("about")
-                            },
+                            onClick = { showMenu = false; onNavigate("about") },
                             leadingIcon = { Icon(Icons.Default.Info, contentDescription = null) }
                         )
                         DropdownMenuItem(
                             text = { Text("Help and Support") },
-                            onClick = {
-                                showMenu = false
-                                onNavigate("help_support")
-                            },
+                            onClick = { showMenu = false; onNavigate("help_support") },
                             leadingIcon = { Icon(Icons.Default.Help, contentDescription = null) }
                         )
                     }
@@ -188,35 +175,23 @@ fun AskScreen(
                 onAddPhoto = { showNewPhotoSheet = true },
                 onMicClick = {
                     if (permissionState.status.isGranted) {
-                        if (uiState.isListening) {
-                            viewModel.stopListening()
-                        } else {
-                            viewModel.startListening()
-                        }
+                        if (uiState.isListening) viewModel.stopListening() else viewModel.startListening()
                     } else if (permissionState.status.shouldShowRationale) {
                         permissionState.launchPermissionRequest()
                     } else {
-                        if (!permissionState.status.isGranted) {
-                            showPermissionSheet = true
-                        } else {
-                            permissionState.launchPermissionRequest()
-                        }
+                        if (!permissionState.status.isGranted) showPermissionSheet = true
+                        else permissionState.launchPermissionRequest()
                     }
                 }
             )
         }
     ) { padding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-        ) {
+        Box(modifier = Modifier.fillMaxSize().padding(padding)) {
             Column(modifier = Modifier.fillMaxSize()) {
+                // Photo strip
                 if (uiState.photoUris.isNotEmpty()) {
                     LazyRow(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         contentPadding = PaddingValues(horizontal = 4.dp)
                     ) {
@@ -272,21 +247,11 @@ fun AskScreen(
                             onSegmentChange = { viewModel.playPageSound() }
                         )
                     }
-                    
-                    if (uiState.isSending) {
-                        item {
-                            Spacer(Modifier.height(8.dp))
-                        }
-                    }
                 }
             }
 
             if (uiState.isSending) {
-                LinearProgressIndicator(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                )
+                LinearProgressIndicator(modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth())
             }
 
             // Session loading overlay
@@ -298,19 +263,19 @@ fun AskScreen(
                         .clickable(enabled = false) {},
                     contentAlignment = Alignment.Center
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        // FIX: Mark this region as a live region so TalkBack announces
+                        // "Preparing AI Environment" without the user having to navigate to it.
+                        modifier = Modifier.semantics {
+                            liveRegion = LiveRegionMode.Polite
+                            contentDescription = "Preparing AI Environment. Please wait."
+                        }
+                    ) {
                         CircularProgressIndicator()
                         Spacer(Modifier.height(16.dp))
-                        Text(
-                            "Preparing AI Environment...",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        Text(
-                            "Optimizing session memory",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        Text("Preparing AI Environment…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+                        Text("Optimizing session memory", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -319,17 +284,10 @@ fun AskScreen(
                 visible = showScrollToBottom,
                 enter = fadeIn() + scaleIn(),
                 exit = fadeOut() + scaleOut(),
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(16.dp)
-                    .padding(bottom = 8.dp)
+                modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp).padding(bottom = 8.dp)
             ) {
                 FloatingActionButton(
-                    onClick = {
-                        scope.launch {
-                            scrollState.animateScrollToItem(uiState.messages.size - 1)
-                        }
-                    },
+                    onClick = { scope.launch { scrollState.animateScrollToItem(uiState.messages.size - 1) } },
                     containerColor = MaterialTheme.colorScheme.secondaryContainer,
                     contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                     modifier = Modifier.size(40.dp),
@@ -351,31 +309,20 @@ fun AskScreen(
                 tempPhotoUri = uri
                 cameraLauncher.launch(uri)
             },
-            onUploadPhoto = {
-                showNewPhotoSheet = false
-                photoPickerLauncher.launch("image/*")
-            }
+            onUploadPhoto = { showNewPhotoSheet = false; photoPickerLauncher.launch("image/*") }
         )
     }
 
     if (showPermissionSheet) {
-        ModalBottomSheet(
-            onDismissRequest = { showPermissionSheet = false },
-            sheetState = sheetState,
-            dragHandle = null
-        ) {
+        ModalBottomSheet(onDismissRequest = { showPermissionSheet = false }, sheetState = sheetState, dragHandle = null) {
             PermissionRationaleContent(
                 onDismiss = { showPermissionSheet = false },
-                onRequestPermission = {
-                    showPermissionSheet = false
-                    permissionState.launchPermissionRequest()
-                },
+                onRequestPermission = { showPermissionSheet = false; permissionState.launchPermissionRequest() },
                 onOpenSettings = {
                     showPermissionSheet = false
-                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                         data = Uri.fromParts("package", context.packageName, null)
-                    }
-                    context.startActivity(intent)
+                    })
                 }
             )
         }
@@ -389,24 +336,12 @@ fun PermissionRationaleContent(
     onOpenSettings: () -> Unit
 ) {
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(24.dp)
-            .padding(bottom = 32.dp),
+        modifier = Modifier.fillMaxWidth().padding(24.dp).padding(bottom = 32.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Icon(
-            Icons.Default.Mic,
-            contentDescription = null,
-            modifier = Modifier.size(48.dp),
-            tint = MaterialTheme.colorScheme.primary
-        )
+        Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
         Spacer(Modifier.height(16.dp))
-        Text(
-            "Microphone Permission",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold
-        )
+        Text("Microphone Permission", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
         Text(
             "PhotoLens needs microphone access to enable voice typing. This allows you to ask questions about your photos by speaking.",
@@ -415,25 +350,10 @@ fun PermissionRationaleContent(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(32.dp))
-        Button(
-            onClick = onRequestPermission,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Grant Permission")
-        }
+        Button(onClick = onRequestPermission, modifier = Modifier.fillMaxWidth()) { Text("Grant Permission") }
         Spacer(Modifier.height(8.dp))
-        OutlinedButton(
-            onClick = onOpenSettings,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Open Settings")
-        }
-        TextButton(
-            onClick = onDismiss,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("Not Now")
-        }
+        OutlinedButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) { Text("Open Settings") }
+        TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text("Not Now") }
     }
 }
 
@@ -443,7 +363,7 @@ fun ChatBubble(
     index: Int,
     total: Int,
     settings: com.photolens.data.model.AppSettings,
-    ttsManager: com.photolens.util.TtsManager,
+    ttsManager: TtsManager,
     onCopy: () -> Unit,
     onShare: () -> Unit,
     onRegenerate: () -> Unit,
@@ -453,12 +373,8 @@ fun ChatBubble(
     val alignment = if (message.isUser) Alignment.End else Alignment.Start
     val containerColor = if (message.isUser) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant
     val contentColor = if (message.isUser) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
-    val shape = if (message.isUser) {
-        RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp)
-    } else {
-        RoundedCornerShape(16.dp, 16.dp, 16.dp, 4.dp)
-    }
-
+    val shape = if (message.isUser) RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp)
+    else RoundedCornerShape(16.dp, 16.dp, 16.dp, 4.dp)
     val speakerLabel = if (message.isUser) "You said: " else "AI said: "
 
     Column(
@@ -470,25 +386,11 @@ fun ChatBubble(
         horizontalAlignment = alignment
     ) {
         if (!message.isUser && !message.thoughts.isNullOrEmpty()) {
-            ReasoningBlock(
-                thoughts = message.thoughts,
-                modifier = Modifier
-                    .padding(bottom = 4.dp)
-                    .fillMaxWidth(0.85f)
-            )
+            ReasoningBlock(thoughts = message.thoughts, modifier = Modifier.padding(bottom = 4.dp).fillMaxWidth(0.85f))
         }
 
-        Box(
-            modifier = Modifier
-                .clip(shape)
-                .background(containerColor)
-                .padding(horizontal = 12.dp, vertical = 8.dp)
-        ) {
-            Text(
-                text = message.content,
-                color = contentColor,
-                style = MaterialTheme.typography.bodyLarge
-            )
+        Box(modifier = Modifier.clip(shape).background(containerColor).padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Text(text = message.content, color = contentColor, style = MaterialTheme.typography.bodyLarge)
         }
 
         if (!message.isUser && !message.isStreaming) {
@@ -507,7 +409,7 @@ fun ChatBubble(
                     Icon(Icons.Default.Refresh, contentDescription = "Regenerate", modifier = Modifier.size(16.dp))
                 }
             }
-            
+
             ReaderComponent(
                 text = message.content,
                 settings = settings,
@@ -533,19 +435,9 @@ fun ChatInput(
     onAddPhoto: () -> Unit,
     onMicClick: () -> Unit
 ) {
-    Surface(
-        tonalElevation = 4.dp,
-        modifier = Modifier
-            .fillMaxWidth()
-            .shadow(8.dp)
-            .alpha(if (enabled) 1f else 0.6f)
-    ) {
+    Surface(tonalElevation = 4.dp, modifier = Modifier.fillMaxWidth().shadow(8.dp).alpha(if (enabled) 1f else 0.6f)) {
         Row(
-            modifier = Modifier
-                .padding(8.dp)
-                .padding(bottom = 16.dp)
-                .navigationBarsPadding()
-                .imePadding(),
+            modifier = Modifier.padding(8.dp).padding(bottom = 16.dp).navigationBarsPadding().imePadding(),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onAddPhoto, enabled = enabled) {
@@ -556,8 +448,8 @@ fun ChatInput(
                 value = value,
                 onValueChange = onValueChange,
                 modifier = Modifier.weight(1f),
-                placeholder = { 
-                    Text(if (!enabled) "Initializing AI..." else if (isListening) "Listening..." else "Ask something...") 
+                placeholder = {
+                    Text(if (!enabled) "Initializing AI…" else if (isListening) "Listening…" else "Ask something…")
                 },
                 maxLines = 4,
                 enabled = enabled && !isSending,
@@ -570,7 +462,7 @@ fun ChatInput(
                 shape = RoundedCornerShape(24.dp)
             )
             Spacer(Modifier.width(8.dp))
-            
+
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (isSending) {
                     IconButton(
@@ -587,12 +479,10 @@ fun ChatInput(
                     IconButton(
                         onClick = onMicClick,
                         enabled = enabled,
-                        colors = IconButtonDefaults.iconButtonColors(
-                            contentColor = micColor
-                        )
+                        colors = IconButtonDefaults.iconButtonColors(contentColor = micColor)
                     ) {
                         Icon(
-                            if (isListening) Icons.Default.MicOff else Icons.Default.Mic, 
+                            if (isListening) Icons.Default.MicOff else Icons.Default.Mic,
                             contentDescription = if (isListening) "Stop listening" else "Voice typing"
                         )
                     }
@@ -600,9 +490,7 @@ fun ChatInput(
                     IconButton(
                         onClick = onClearInput,
                         enabled = enabled,
-                        colors = IconButtonDefaults.iconButtonColors(
-                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                        colors = IconButtonDefaults.iconButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
                     ) {
                         Icon(Icons.Default.Clear, contentDescription = "Clear text")
                     }

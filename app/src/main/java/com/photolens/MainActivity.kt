@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.dp
 import com.google.accompanist.permissions.*
 import androidx.lifecycle.lifecycleScope
 import com.photolens.data.local.LiteRtLmManager
+import com.photolens.data.local.PhotoDescriptionDao
 import com.photolens.data.local.SettingsDataStore
 import com.photolens.data.model.AccentColor
 import com.photolens.data.model.AppSettings
@@ -41,6 +42,11 @@ class MainActivity : FragmentActivity() {
 
     @Inject lateinit var liteRtLmManager: LiteRtLmManager
     @Inject lateinit var settingsDataStore: SettingsDataStore
+    // FIX: Inject DAO so we can call resetStuckGenerating on every cold start.
+    // Previously this was only called inside RoomDatabase's onCreate/onOpen callback,
+    // meaning photos stuck in GENERATING state after a process-kill stayed stuck
+    // until the next full DB recreation (which almost never happens).
+    @Inject lateinit var photoDescriptionDao: PhotoDescriptionDao
 
     private val _sharedUri = mutableStateOf<Uri?>(null)
     private val _sharedUris = mutableStateOf<List<Uri>>(emptyList())
@@ -53,23 +59,28 @@ class MainActivity : FragmentActivity() {
 
         lifecycleScope.launch {
             try {
+                // FIX: Reset any rows stuck in GENERATING on every cold start.
+                // If the process was killed mid-inference, those rows would otherwise
+                // stay in GENERATING forever and show a spinner that never resolves.
+                photoDescriptionDao.resetStuckGenerating()
+
                 val settings = settingsDataStore.settings.first()
                 liteRtLmManager.initialize(settings)
             } catch (e: Exception) {
-                // Ignore initialization errors on startup (e.g. model not downloaded yet)
+                // Ignore init errors on startup (e.g. model not downloaded yet).
                 e.printStackTrace()
             }
         }
 
         setContent {
             val settings by settingsDataStore.settings.collectAsState(initial = AppSettings())
-            
+
             PhotoLensTheme(
                 appTheme = settings?.theme ?: AppTheme.SYSTEM,
                 accentColor = settings?.accentColor ?: AccentColor.DYNAMIC
             ) {
                 PhotoLensPermissionGate(settingsDataStore, _sharedUri.value, _sharedUris.value) {
-                    _sharedUri.value = null // Clear after navigation
+                    _sharedUri.value = null
                     _sharedUris.value = emptyList()
                 }
             }
@@ -88,8 +99,8 @@ class MainActivity : FragmentActivity() {
             }
             Intent.ACTION_SEND -> {
                 if (intent.type?.startsWith("image/") == true) {
-                    (intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM) ?: 
-                     intent.getParcelableExtra<Uri>(Intent.EXTRA_TEXT))?.let { 
+                    (intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                        ?: intent.getParcelableExtra<Uri>(Intent.EXTRA_TEXT))?.let {
                         _sharedUri.value = com.photolens.util.localizeUri(this, it)
                     }
                 }
@@ -120,10 +131,7 @@ private fun PhotoLensPermissionGate(
     onSharedUriHandled: () -> Unit
 ) {
     val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        listOf(
-            Manifest.permission.READ_MEDIA_IMAGES,
-            Manifest.permission.READ_MEDIA_VIDEO
-        )
+        listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
     } else {
         listOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
@@ -132,7 +140,6 @@ private fun PhotoLensPermissionGate(
     val settings by settingsDataStore.settings.collectAsState(initial = null)
     val scope = rememberCoroutineScope()
 
-    // Auto-request on first launch
     LaunchedEffect(settings?.hasRequestedPermissions) {
         val hasRequested = settings?.hasRequestedPermissions ?: false
         if (!permissionState.allPermissionsGranted && !hasRequested) {
@@ -147,7 +154,7 @@ private fun PhotoLensPermissionGate(
         }
         else -> {
             val context = LocalContext.current
-            val isPermanentlyDenied = settings?.hasRequestedPermissions == true && 
+            val isPermanentlyDenied = settings?.hasRequestedPermissions == true &&
                     permissionState.permissions.any { it.status.isPermanentlyDenied() }
 
             PermissionRationaleScreen(
@@ -169,32 +176,16 @@ private fun PhotoLensPermissionGate(
 }
 
 @Composable
-private fun PermissionRationaleScreen(
-    isPermanentlyDenied: Boolean,
-    onAction: () -> Unit
-) {
+private fun PermissionRationaleScreen(isPermanentlyDenied: Boolean, onAction: () -> Unit) {
     Surface(modifier = Modifier.fillMaxSize()) {
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(32.dp)
-                .semantics { contentDescription = "Permission required screen" },
+            modifier = Modifier.fillMaxSize().padding(32.dp).semantics { contentDescription = "Permission required screen" },
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Icon(
-                Icons.Default.PhotoLibrary,
-                contentDescription = null,
-                modifier = Modifier.size(72.dp),
-                tint = MaterialTheme.colorScheme.primary
-            )
+            Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(72.dp), tint = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.height(24.dp))
-            Text(
-                "Photos Permission Needed",
-                style = MaterialTheme.typography.headlineSmall,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.semantics { heading() }
-            )
+            Text("Photos Permission Needed", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center, modifier = Modifier.semantics { heading() })
             Spacer(Modifier.height(12.dp))
             Text(
                 if (isPermanentlyDenied) {
@@ -207,10 +198,7 @@ private fun PermissionRationaleScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(Modifier.height(24.dp))
-            Button(
-                onClick = onAction,
-                modifier = Modifier.fillMaxWidth()
-            ) {
+            Button(onClick = onAction, modifier = Modifier.fillMaxWidth()) {
                 Text(if (isPermanentlyDenied) "Open Settings" else "Grant Permission")
             }
         }

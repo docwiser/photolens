@@ -36,58 +36,92 @@ fun ReaderComponent(
     val segments = remember(text, settings.readMode, settings.charChunkSize) {
         splitByReadMode(text, settings.readMode, settings.charChunkSize)
     }
-    
-    var currentSegIdx by remember { mutableIntStateOf(0) }
+
+    // currentSegIdx is a MutableState so lambdas that capture it always see the
+    // current value via .value — fixes the stale-closure bug where playNext always
+    // re-read the index that was current at the time remember() ran.
+    val currentSegIdx = remember { mutableIntStateOf(0) }
     var isPlaying by remember { mutableStateOf(false) }
 
+    // Stop and clear listener when the component leaves composition entirely
+    // (e.g. user navigates away, description panel collapses).
+    DisposableEffect(Unit) {
+        onDispose {
+            ttsManager.stop()
+            ttsManager.setOnFinishListener(null)
+        }
+    }
+
+    // Honour stopOnBackground setting.
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, settings.stopOnBackground) {
         val observer = LifecycleEventObserver { _, event ->
-            if ((event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) && 
-                settings.stopOnBackground && isPlaying) {
+            if ((event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP)
+                && settings.stopOnBackground && isPlaying
+            ) {
                 isPlaying = false
+                ttsManager.stop()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Reset position when the source text changes (e.g. new description loaded or
+    // streaming adds more content). Don't auto-restart — let the autoplay effect handle that.
+    LaunchedEffect(text) {
+        currentSegIdx.intValue = 0
+        isPlaying = false
+        ttsManager.stop()
+        ttsManager.setOnFinishListener(null)
+    }
+
+    // Autoplay on first load only. Guarded so re-composition after a manual pause
+    // doesn't restart playback.
+    var hasAutoplayed by remember { mutableStateOf(false) }
+    LaunchedEffect(text) { hasAutoplayed = false }
+    LaunchedEffect(hasAutoplayed) {
+        if (settings.autoplayOnLoad && !hasAutoplayed && segments.isNotEmpty()) {
+            hasAutoplayed = true
+            isPlaying = true
         }
     }
 
-    val playNext = {
-        if (currentSegIdx < segments.size - 1) {
-            currentSegIdx++
-            onSegmentChange()
-            if (isPlaying) {
-                ttsManager.speak(segments[currentSegIdx])
-            }
-        } else {
-            isPlaying = false
-            ttsManager.stop()
-        }
-    }
-
+    // Core playback effect. Keys: isPlaying only.
+    // NOT keyed on currentSegIdx or segments so that navigating prev/next while
+    // playing doesn't restart the entire effect — speak() is called directly from
+    // the button handlers in that case.
+    // NOT keyed on segments.firstOrNull() so that streaming description updates
+    // don't interrupt mid-playback.
     LaunchedEffect(isPlaying) {
         if (isPlaying && segments.isNotEmpty()) {
+            // Register the finish listener. The lambda reads currentSegIdx.intValue
+            // at call-time (not capture-time) so it always advances the real current index.
+            // onDone fires on a binder thread; TtsManager posts it to Main via Handler
+            // so the Compose state writes here are safe.
             ttsManager.setOnFinishListener {
-                playNext()
+                val next = currentSegIdx.intValue + 1
+                if (next < segments.size) {
+                    currentSegIdx.intValue = next
+                    onSegmentChange()
+                    ttsManager.speak(segments[next])
+                } else {
+                    isPlaying = false
+                    ttsManager.stop()
+                    ttsManager.setOnFinishListener(null)
+                }
             }
-            ttsManager.speak(segments[currentSegIdx])
+            ttsManager.speak(segments[currentSegIdx.intValue])
         } else {
             ttsManager.stop()
             ttsManager.setOnFinishListener(null)
         }
     }
 
-    // Handle initial autoplay if needed (though usually it's per message)
-    // The docplay had autoplayOnLoad.
-    var hasAutoplayed by remember { mutableStateOf(false) }
-    LaunchedEffect(text) {
-        if (settings.autoplayOnLoad && !hasAutoplayed) {
-            isPlaying = true
-            hasAutoplayed = true
-        }
-    }
+    val modeLabel = settings.readMode.name
+        .lowercase()
+        .removeSuffix("s")
+        .replaceFirstChar { it.uppercase() }
 
     Surface(
         color = MaterialTheme.colorScheme.surface,
@@ -96,50 +130,48 @@ fun ReaderComponent(
         modifier = modifier
     ) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(4.dp),
+            modifier = Modifier.fillMaxWidth().padding(4.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            val modeLabel = settings.readMode.name.lowercase().removeSuffix("s").replaceFirstChar { it.uppercase() }
-            
-            // Prev Segment
             ReaderButton(
                 icon = Icons.Default.SkipPrevious,
                 label = "Prev",
                 contentDescription = "Previous $modeLabel",
                 onClick = {
-                    if (currentSegIdx > 0) {
-                        currentSegIdx--
+                    val prev = (currentSegIdx.intValue - 1).coerceAtLeast(0)
+                    if (prev != currentSegIdx.intValue) {
+                        currentSegIdx.intValue = prev
                         onSegmentChange()
-                        if (isPlaying) ttsManager.speak(segments[currentSegIdx])
+                        // Stop current utterance before starting the new one to avoid overlap.
+                        ttsManager.stop()
+                        if (isPlaying) ttsManager.speak(segments[prev])
                     }
                 },
                 modifier = Modifier.weight(1f)
             )
 
-            // Play/Pause
             ReaderButton(
                 icon = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
                 label = if (isPlaying) "Pause" else "Play",
-                contentDescription = if (isPlaying) "Pause" else "Play",
+                contentDescription = if (isPlaying) "Pause reading" else "Play reading",
                 onClick = { isPlaying = !isPlaying },
                 containerColor = MaterialTheme.colorScheme.primary,
                 contentColor = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier.weight(1f)
             )
 
-            // Next Segment
             ReaderButton(
                 icon = Icons.Default.SkipNext,
                 label = "Next",
                 contentDescription = "Next $modeLabel",
                 onClick = {
-                    if (currentSegIdx < segments.size - 1) {
-                        currentSegIdx++
+                    val next = (currentSegIdx.intValue + 1).coerceAtMost(segments.size - 1)
+                    if (next != currentSegIdx.intValue) {
+                        currentSegIdx.intValue = next
                         onSegmentChange()
-                        if (isPlaying) ttsManager.speak(segments[currentSegIdx])
+                        ttsManager.stop()
+                        if (isPlaying) ttsManager.speak(segments[next])
                     }
                 },
                 modifier = Modifier.weight(1f)
@@ -162,16 +194,20 @@ fun ReaderButton(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
             .background(containerColor)
-            .semantics {
-                this.contentDescription = contentDescription ?: label
-            }
+            .semantics { this.contentDescription = contentDescription ?: label }
             .clickable { onClick() }
             .padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
         Icon(icon, contentDescription = null, tint = contentColor, modifier = Modifier.size(20.dp))
-        Text(label, style = MaterialTheme.typography.labelSmall, color = contentColor, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = contentColor,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold
+        )
     }
 }
 
@@ -184,11 +220,12 @@ fun splitByReadMode(text: String, mode: ReadMode, charChunkSize: Int = 1): List<
             else chars.chunked(charChunkSize).map { it.joinToString("") }
         }
         ReadMode.WORDS -> text.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-        ReadMode.SENTENCES -> {
-            val regex = Regex("[^.!?]+[.!?]+[\"']?|[^.!?]+$")
-            regex.findAll(text).map { it.value.trim() }.filter { it.isNotBlank() }.toList()
-        }
-        ReadMode.PARAGRAPHS -> text.split(Regex("\\n{2,}")).map { it.trim() }.filter { it.isNotBlank() }
-        ReadMode.LINES -> text.split(Regex("\\r?\\n")).map { it.trim() }.filter { it.isNotBlank() }
+        ReadMode.SENTENCES ->
+            Regex("[^.!?]+[.!?]+[\"']?|[^.!?]+$")
+                .findAll(text).map { it.value.trim() }.filter { it.isNotBlank() }.toList()
+        ReadMode.PARAGRAPHS ->
+            text.split(Regex("\\n{2,}")).map { it.trim() }.filter { it.isNotBlank() }
+        ReadMode.LINES ->
+            text.split(Regex("\\r?\\n")).map { it.trim() }.filter { it.isNotBlank() }
     }
 }

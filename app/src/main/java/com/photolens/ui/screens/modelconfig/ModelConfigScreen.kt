@@ -20,7 +20,6 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.photolens.data.model.*
 import com.photolens.util.*
-import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -55,7 +54,7 @@ fun ModelConfigScreen(
                 .padding(bottom = 32.dp)
         ) {
             SectionHeader("Available AI Models")
-            
+
             uiState.models.forEach { modelStatus ->
                 ModelItem(
                     status = modelStatus,
@@ -66,8 +65,7 @@ fun ModelConfigScreen(
                     onDelete = { viewModel.deleteModel(modelStatus.model) },
                     onSelect = { viewModel.selectModel(modelStatus.model.id) },
                     onVisitRepo = {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(modelStatus.model.baseUrl))
-                        context.startActivity(intent)
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(modelStatus.model.baseUrl)))
                     },
                     onContactSupport = { onNavigate("help_support") }
                 )
@@ -75,40 +73,21 @@ fun ModelConfigScreen(
             }
 
             HorizontalDivider(Modifier.padding(vertical = 16.dp))
-            
+
             Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp)
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp)
             ) {
                 Column(Modifier.padding(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Default.SettingsSuggest,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary
-                        )
+                        Icon(Icons.Default.SettingsSuggest, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                         Spacer(Modifier.width(12.dp))
-                        Text(
-                            "AI Parameters & Configurations",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold
-                        )
+                        Text("AI Parameters & Configurations", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     }
                     Spacer(Modifier.height(8.dp))
-                    Text(
-                        "To manage AI parameters like temperature, top-p, and top-k, please go to Settings > AI settings.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Text("To manage AI parameters like temperature, top-p, and top-k, please go to Settings > AI settings.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.height(12.dp))
-                    Button(
-                        onClick = { onNavigate("settings") },
-                        modifier = Modifier.align(Alignment.End)
-                    ) {
+                    Button(onClick = { onNavigate("settings") }, modifier = Modifier.align(Alignment.End)) {
                         Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Go to Settings")
@@ -139,10 +118,11 @@ fun ModelItem(
     var showRamWarning by remember { mutableStateOf<RamWarningType?>(null) }
 
     Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp),
-        border = if (isSelected) ButtonDefaults.outlinedButtonBorder.copy(brush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.primary), width = 2.dp) else null
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        border = if (isSelected) ButtonDefaults.outlinedButtonBorder.copy(
+            brush = androidx.compose.ui.graphics.SolidColor(MaterialTheme.colorScheme.primary),
+            width = 2.dp
+        ) else null
     ) {
         Column(Modifier.padding(16.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -160,25 +140,43 @@ fun ModelItem(
                     RadioButton(selected = isSelected, onClick = onSelect)
                 }
             }
-            
+
             Spacer(Modifier.height(8.dp))
             Text(model.description, style = MaterialTheme.typography.bodyMedium)
-            
             Spacer(Modifier.height(12.dp))
-            
-            // Status/Progress
+
+            // FIX: Download progress now has a Polite live region so TalkBack announces
+            // the percentage, speed, and ETA as they update — without the user having to
+            // navigate focus to the progress indicator manually.
             when (status.downloadStatus) {
                 ModelDownloadStatus.DOWNLOADING -> {
                     val fraction = if (status.totalBytes > 0) status.downloadedBytes.toFloat() / status.totalBytes else 0f
-                    LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
-                    Text(
-                        "${formatBytes(status.downloadedBytes)} / ${formatBytes(status.totalBytes)} • ${formatSpeed(status.downloadSpeedBps)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(top = 4.dp)
-                    )
+                    val pct = (fraction * 100).toInt()
+                    val speedStr = formatSpeed(status.downloadSpeedBps)
+                    val etaStr = formatEta(status.estimatedSecondsRemaining)
+                    val progressLabel = "$pct% downloaded. $speedStr. $etaStr"
+
+                    Column(
+                        modifier = Modifier.semantics {
+                            // FIX: Live region — TalkBack reads this automatically on update.
+                            liveRegion = LiveRegionMode.Polite
+                            contentDescription = progressLabel
+                        }
+                    ) {
+                        LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                        Text(
+                            "${formatBytes(status.downloadedBytes)} / ${formatBytes(status.totalBytes)} • $speedStr",
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
                 }
                 ModelDownloadStatus.ERROR -> {
-                    Text("Error: ${status.errorMessage}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+                    Text(
+                        "Error: ${status.errorMessage}",
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.labelSmall
+                    )
                 }
                 else -> {}
             }
@@ -189,7 +187,7 @@ fun ModelItem(
                 OutlinedButton(onClick = onVisitRepo, modifier = Modifier.weight(1f)) {
                     Text("Visit Model Repository (Opens in browser)", style = MaterialTheme.typography.labelSmall)
                 }
-                
+
                 when (status.downloadStatus) {
                     ModelDownloadStatus.NOT_DOWNLOADED, ModelDownloadStatus.ERROR -> {
                         Button(
@@ -201,19 +199,21 @@ fun ModelItem(
                                 }
                             },
                             modifier = Modifier.weight(1f)
-                        ) {
-                            Text("Download")
-                        }
+                        ) { Text("Download") }
                     }
                     ModelDownloadStatus.DOWNLOADING -> {
-                        Button(onClick = onCancel, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)) {
-                            Text("Cancel")
-                        }
+                        Button(
+                            onClick = onCancel,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                        ) { Text("Cancel") }
                     }
                     ModelDownloadStatus.DOWNLOADED -> {
-                        OutlinedButton(onClick = onDelete, modifier = Modifier.weight(1f), colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)) {
-                            Text("Delete")
-                        }
+                        OutlinedButton(
+                            onClick = onDelete,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                        ) { Text("Delete") }
                     }
                 }
             }
@@ -225,61 +225,17 @@ fun ModelItem(
             onDismissRequest = { showRamWarning = null },
             title = { Text("Insufficient RAM") },
             text = { Text("Your device doesn't have enough RAM to run this model. Please try a smaller model or contact us for support.") },
-            confirmButton = {
-                TextButton(onClick = { showRamWarning = null; onContactSupport() }) { Text("Contact Us") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRamWarning = null }) { Text("Understood") }
-            }
+            confirmButton = { TextButton(onClick = { showRamWarning = null; onContactSupport() }) { Text("Contact Us") } },
+            dismissButton = { TextButton(onClick = { showRamWarning = null }) { Text("Understood") } }
         )
     } else if (showRamWarning == RamWarningType.RECOMMENDED) {
         AlertDialog(
             onDismissRequest = { showRamWarning = null },
             title = { Text("Low RAM Warning") },
             text = { Text("Your device has low RAM recommended for this model. If you download and run this model, your device may slow down.") },
-            confirmButton = {
-                Button(onClick = { showRamWarning = null; onDownload() }) { Text("Download anyway") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRamWarning = null }) { Text("Cancel") }
-            }
+            confirmButton = { Button(onClick = { showRamWarning = null; onDownload() }) { Text("Download anyway") } },
+            dismissButton = { TextButton(onClick = { showRamWarning = null }) { Text("Cancel") } }
         )
-    }
-}
-
-@Composable
-private fun BackendSelector(selected: Backend, onSelect: (Backend) -> Unit) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-            .semantics(mergeDescendants = true) {
-                contentDescription = "Inference backend. Selected: ${selected.name}"
-            }
-    ) {
-        Text(
-            "Inference Backend",
-            style = MaterialTheme.typography.bodyLarge,
-            fontWeight = FontWeight.Medium
-        )
-        Text(
-            "GPU is recommended for faster generation",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Backend.entries.forEach { backend ->
-                FilterChip(
-                    selected = selected == backend,
-                    onClick = { onSelect(backend) },
-                    label = { Text(backend.name) },
-                    leadingIcon = if (selected == backend) {
-                        { Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
-                    } else null
-                )
-            }
-        }
     }
 }
 
@@ -289,45 +245,6 @@ private fun SectionHeader(title: String) {
         title,
         style = MaterialTheme.typography.labelLarge,
         color = MaterialTheme.colorScheme.primary,
-        modifier = Modifier
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-            .semantics { heading() }
+        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).semantics { heading() }
     )
-}
-
-@Composable
-private fun AiSlider(
-    label: String,
-    value: Float,
-    range: ClosedFloatingPointRange<Float>,
-    description: String,
-    format: (Float) -> String,
-    steps: Int = 0,
-    onValueChange: (Float) -> Unit
-) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-    ) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Column(Modifier.weight(1f)) {
-                Text(label, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
-                Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            Text(
-                format(value),
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.primary,
-                fontWeight = FontWeight.Bold
-            )
-        }
-        Slider(
-            value = value,
-            onValueChange = onValueChange,
-            valueRange = range,
-            steps = steps,
-            modifier = Modifier.fillMaxWidth()
-        )
-    }
 }

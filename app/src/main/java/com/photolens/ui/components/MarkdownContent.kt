@@ -26,8 +26,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -57,6 +61,11 @@ data class MarkdownAnnotatedString(
     val annotatedString: AnnotatedString,
     val inlineContent: Map<String, InlineTextContent>
 )
+
+sealed class InlineSegment {
+    data class Plain(val text: String) : InlineSegment()
+    data class Link(val text: String, val url: String) : InlineSegment()
+}
 
 // ====================== COMPONENTS ======================
 
@@ -104,14 +113,56 @@ fun MarkdownText(
 ) {
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
-    val result = remember(text, style, colorScheme) { parseInline(text, context, style, colorScheme) }
-    
-    Text(
-        text = result.annotatedString,
-        inlineContent = result.inlineContent,
-        style = style,
-        modifier = modifier
-    )
+    val hasLinks = remember(text) { text.contains(Regex("""\[[^\]]+]\([^)]+\)""")) }
+
+    if (hasLinks) {
+        val segments = remember(text) { splitTextAndLinks(text) }
+        FlowRow(modifier = modifier) {
+            segments.forEach { segment ->
+                when (segment) {
+                    is InlineSegment.Plain -> {
+                        val result = remember(segment.text, style, colorScheme) {
+                            parseInline(segment.text, context, style, colorScheme)
+                        }
+                        Text(
+                            text = result.annotatedString,
+                            inlineContent = result.inlineContent,
+                            style = style
+                        )
+                    }
+                    is InlineSegment.Link -> {
+                        TextButton(
+                            onClick = {
+                                try {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(segment.url)))
+                                } catch (e: Exception) {
+                                    (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                                        .setPrimaryClip(ClipData.newPlainText("URL", segment.url))
+                                }
+                            },
+                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                        ) {
+                            Text(
+                                text = segment.text,
+                                style = style.copy(
+                                    color = colorScheme.primary,
+                                    textDecoration = TextDecoration.Underline
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        val result = remember(text, style, colorScheme) { parseInline(text, context, style, colorScheme) }
+        Text(
+            text = result.annotatedString,
+            inlineContent = result.inlineContent,
+            style = style,
+            modifier = modifier
+        )
+    }
 }
 
 @Composable
@@ -131,17 +182,23 @@ fun RenderElement(element: MdElement) {
                     .padding(vertical = 8.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
-                    .clickable { expanded = !expanded }
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .semantics(mergeDescendants = true) {
+                            role = Role.Button
+                            stateDescription = if (expanded) "Expanded" else "Collapsed"
+                        }
+                        .clickable { expanded = !expanded }
+                        .padding(16.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(text = element.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Icon(
                         imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                        contentDescription = if (expanded) "Collapse" else "Expand"
+                        contentDescription = null
                     )
                 }
                 if (expanded) {
@@ -270,6 +327,23 @@ fun RenderElement(element: MdElement) {
 }
 
 // ====================== PARSERS ======================
+
+fun splitTextAndLinks(text: String): List<InlineSegment> {
+    val segments = mutableListOf<InlineSegment>()
+    val linkRegex = Regex("""\[([^\]]+)]\(([^)]+)\)""")
+    var lastEnd = 0
+    for (match in linkRegex.findAll(text)) {
+        if (match.range.first > lastEnd) {
+            segments.add(InlineSegment.Plain(text.substring(lastEnd, match.range.first)))
+        }
+        segments.add(InlineSegment.Link(match.groupValues[1], match.groupValues[2]))
+        lastEnd = match.range.last + 1
+    }
+    if (lastEnd < text.length) {
+        segments.add(InlineSegment.Plain(text.substring(lastEnd)))
+    }
+    return segments
+}
 
 fun parseMarkdown(text: String): List<MdElement> {
     val lines = text.lines()
