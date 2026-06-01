@@ -31,6 +31,7 @@ fun ReaderComponent(
     ttsManager: TtsManager,
     onOpenSettings: () -> Unit,
     onSegmentChange: () -> Unit = {},
+    enableAutoplay: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val segments = remember(text, settings.readMode, settings.charChunkSize) {
@@ -81,7 +82,7 @@ fun ReaderComponent(
     var hasAutoplayed by remember { mutableStateOf(false) }
     LaunchedEffect(text) { hasAutoplayed = false }
     LaunchedEffect(hasAutoplayed) {
-        if (settings.autoplayOnLoad && !hasAutoplayed && segments.isNotEmpty()) {
+        if (enableAutoplay && !hasAutoplayed && segments.isNotEmpty()) {
             hasAutoplayed = true
             isPlaying = true
         }

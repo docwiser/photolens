@@ -155,11 +155,36 @@ private fun isHeif(context: Context, uri: Uri): Boolean {
 private fun prepareSecurePhoto(context: Context, uri: Uri, settings: AppSettings): Uri {
     try {
         val tempFile = File(context.cacheDir, "shared_${System.currentTimeMillis()}_${uri.lastPathSegment}.jpg")
+        val options = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
         context.contentResolver.openInputStream(uri)?.use { input ->
-            val bitmap = BitmapFactory.decodeStream(input)
+            BitmapFactory.decodeStream(input, null, options)
+        }
+
+        val maxDimension = 1024
+        var inSampleSize = 1
+        if (options.outHeight > maxDimension || options.outWidth > maxDimension) {
+            val halfHeight = options.outHeight / 2
+            val halfWidth = options.outWidth / 2
+            while (halfHeight / inSampleSize >= maxDimension && halfWidth / inSampleSize >= maxDimension) {
+                inSampleSize *= 2
+            }
+        }
+
+        val decodeOptions = BitmapFactory.Options().apply {
+            this.inSampleSize = inSampleSize
+        }
+        val bitmap = context.contentResolver.openInputStream(uri)?.use { input ->
+            BitmapFactory.decodeStream(input, null, decodeOptions)
+        }
+
+        if (bitmap != null) {
             FileOutputStream(tempFile).use { output ->
                 bitmap.compress(Bitmap.CompressFormat.JPEG, 95, output)
             }
+        } else {
+            return uri
         }
 
         val exif = try { ExifInterface(tempFile.absolutePath) } catch (e: Exception) { null }

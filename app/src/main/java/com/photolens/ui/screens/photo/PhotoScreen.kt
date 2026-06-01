@@ -147,7 +147,11 @@ fun PhotoScreen(
                     )
                 }
 
-                Surface(color = MaterialTheme.colorScheme.surface, tonalElevation = 8.dp) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 8.dp,
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 450.dp)
+                ) {
                     Column(Modifier.verticalScroll(rememberScrollState())) {
                         DescriptionPanel(
                             photo = photo,
@@ -349,6 +353,7 @@ private fun DescriptionPanel(
                         settings = settings,
                         ttsManager = viewModel.ttsManager,
                         onOpenSettings = {},
+                        enableAutoplay = settings.autoplayOnLoad,
                         modifier = Modifier.padding(top = 8.dp, start = 28.dp)
                     )
 

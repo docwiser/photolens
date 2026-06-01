@@ -164,6 +164,9 @@ class AskViewModel @Inject constructor(
     fun clearMessages() {
         stopResponse()
         _uiState.update { it.copy(messages = emptyList()) }
+        viewModelScope.launch {
+            liteRtLmManager.prepareChatSession(settings.value)
+        }
     }
 
     fun regenerateMessage(index: Int) {
@@ -176,6 +179,9 @@ class AskViewModel @Inject constructor(
         val prompt = userMessage.content
 
         currentJob = viewModelScope.launch {
+            if (index == 1) {
+                liteRtLmManager.prepareChatSession(settings.value)
+            }
             _uiState.update { state ->
                 val newMsgs = state.messages.take(index).toMutableList()
                 newMsgs.add(Message("", isUser = false, isStreaming = true))
@@ -224,16 +230,6 @@ class AskViewModel @Inject constructor(
     override fun onCleared() {
         super.onCleared()
         voiceToTextParser.destroy()
-
-        // endChatSession is suspend — must run in a coroutine.
-        // NonCancellable ensures it completes even though the ViewModel scope
-        // is being torn down at this point.
-        viewModelScope.launch {
-            withContext(NonCancellable) {
-                // Closes the CHAT session and re-opens a DESCRIPTION session so
-                // background photo generation can resume immediately.
-                liteRtLmManager.endChatSession()
-            }
-        }
+        liteRtLmManager.endChatSessionAsync()
     }
 }

@@ -1,32 +1,31 @@
 package com.photolens.util
 
 import android.util.Base64
-import java.security.MessageDigest
 import java.security.SecureRandom
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
 
 /**
  * Minimal secure password hashing for the PhotoLens Vault.
  *
- * We use SHA-256 + a 16-byte random salt stored alongside the hash.
+ * We use PBKDF2WithHmacSHA256 + a 16-byte random salt stored alongside the hash.
  * The salt and hash are each Base64-encoded and stored separately in
  * DataStore. The plaintext password is NEVER stored.
  *
- * This is not bcrypt, but it is:
+ * This is:
  *   - Salted (prevents rainbow table attacks)
  *   - One-way (cannot be reversed)
  *   - Good enough for a local vault pin on a sandboxed Android app
- *
- * For future iterations, consider using Argon2 via a JNI binding if
- * the performance budget allows.
  */
 object PasswordHasher {
 
-    private const val ALGORITHM = "SHA-256"
+    private const val ALGORITHM = "PBKDF2WithHmacSHA256"
     private const val SALT_LENGTH_BYTES = 16
     private const val ITERATIONS = 10_000
+    private const val KEY_LENGTH_BITS = 256
 
     data class HashedPassword(
-        val hash: String,   // Base64-encoded SHA-256 digest
+        val hash: String,   // Base64-encoded PBKDF2 digest
         val salt: String    // Base64-encoded random salt
     )
 
@@ -59,14 +58,9 @@ object PasswordHasher {
     }
 
     private fun digest(plaintext: String, salt: ByteArray): ByteArray {
-        val md = MessageDigest.getInstance(ALGORITHM)
-        // Stretch the hash with repeated iterations to slow brute-force.
-        var result = (plaintext.toByteArray(Charsets.UTF_8) + salt)
-        repeat(ITERATIONS) {
-            md.reset()
-            result = md.digest(result)
-        }
-        return result
+        val spec = PBEKeySpec(plaintext.toCharArray(), salt, ITERATIONS, KEY_LENGTH_BITS)
+        val skf = SecretKeyFactory.getInstance(ALGORITHM)
+        return skf.generateSecret(spec).encoded
     }
 
     private fun constantTimeEquals(a: ByteArray, b: ByteArray): Boolean {

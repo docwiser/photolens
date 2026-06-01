@@ -113,13 +113,14 @@ class ModelConfigViewModel @Inject constructor(
     }
 
     fun startDownload(model: JsonModel) {
-        downloadService?.startDownload(model) ?: run {
-            val intent = Intent(context, ModelDownloadService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+        val intent = Intent(context, ModelDownloadService::class.java).apply {
+            action = "START_DOWNLOAD"
+            putExtra("model_id", model.id)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            context.startForegroundService(intent)
+        } else {
+            context.startService(intent)
         }
     }
 

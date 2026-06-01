@@ -34,6 +34,7 @@ import com.photolens.data.model.DescriptionState
 import com.photolens.data.model.Photo
 import com.photolens.data.model.ViewMode
 import com.photolens.util.formatDateShort
+import com.photolens.util.buildPhotoContentDescription
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -197,11 +198,4 @@ private fun ListPhotoItem(
             }
         }
     }
-}
-
-private fun buildPhotoContentDescription(photo: Photo): String {
-    val prefix = if (photo.isFavorite) "Favorite photo, " else "Photo, "
-    val date = formatDateShort(photo.dateTaken)
-    val desc = photo.description ?: "No description available"
-    return "$prefix taken on $date. $desc"
 }

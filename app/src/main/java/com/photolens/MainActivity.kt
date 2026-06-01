@@ -33,8 +33,10 @@ import com.photolens.data.model.AppTheme
 import com.photolens.ui.PhotoLensNavGraph
 import com.photolens.ui.theme.PhotoLensTheme
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -95,13 +97,28 @@ class MainActivity : FragmentActivity() {
     private fun handleIntent(intent: Intent) {
         when (intent.action) {
             Intent.ACTION_VIEW -> {
-                intent.data?.let { _sharedUri.value = com.photolens.util.localizeUri(this, it) }
+                intent.data?.let { uri ->
+                    lifecycleScope.launch {
+                        val localized = withContext(Dispatchers.IO) {
+                            com.photolens.util.localizeUri(this@MainActivity, uri)
+                        }
+                        _sharedUri.value = localized
+                    }
+                }
             }
             Intent.ACTION_SEND -> {
                 if (intent.type?.startsWith("image/") == true) {
-                    (intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
-                        ?: intent.getParcelableExtra<Uri>(Intent.EXTRA_TEXT))?.let {
-                        _sharedUri.value = com.photolens.util.localizeUri(this, it)
+                    val streamUri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                    val textUri = intent.getStringExtra(Intent.EXTRA_TEXT)?.let {
+                        try { Uri.parse(it) } catch (e: Exception) { null }
+                    }
+                    (streamUri ?: textUri)?.let { uri ->
+                        lifecycleScope.launch {
+                            val localized = withContext(Dispatchers.IO) {
+                                com.photolens.util.localizeUri(this@MainActivity, uri)
+                            }
+                            _sharedUri.value = localized
+                        }
                     }
                 }
             }
@@ -109,7 +126,12 @@ class MainActivity : FragmentActivity() {
                 if (intent.type?.startsWith("image/") == true) {
                     val uris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
                     if (!uris.isNullOrEmpty()) {
-                        _sharedUris.value = uris.map { com.photolens.util.localizeUri(this, it) }
+                        lifecycleScope.launch {
+                            val localizedList = withContext(Dispatchers.IO) {
+                                uris.map { com.photolens.util.localizeUri(this@MainActivity, it) }
+                            }
+                            _sharedUris.value = localizedList
+                        }
                     }
                 }
             }
@@ -130,10 +152,16 @@ private fun PhotoLensPermissionGate(
     sharedUris: List<Uri>,
     onSharedUriHandled: () -> Unit
 ) {
-    val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        listOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
-    } else {
-        listOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+    val permissions = buildList {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            add(Manifest.permission.READ_MEDIA_IMAGES)
+            add(Manifest.permission.READ_MEDIA_VIDEO)
+        } else {
+            add(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            add(Manifest.permission.ACCESS_MEDIA_LOCATION)
+        }
     }
 
     val permissionState = rememberMultiplePermissionsState(permissions)

@@ -32,6 +32,7 @@ class SettingsViewModel @Inject constructor(
     val availableLanguages: StateFlow<List<Locale>> = settings
         .map { it.ttsEngine }
         .distinctUntilChanged()
+        .combine(ttsManager.isReady) { engine, _ -> engine }
         .flatMapLatest { engine -> flow { emit(ttsManager.getLanguagesForEngine(engine)) } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -39,6 +40,7 @@ class SettingsViewModel @Inject constructor(
     val availableVoices: StateFlow<List<android.speech.tts.Voice>> = settings
         .map { it.ttsLanguage to it.ttsEngine }
         .distinctUntilChanged()
+        .combine(ttsManager.isReady) { pair, _ -> pair }
         .flatMapLatest { (lang, _) ->
             flow {
                 val locale = try { Locale.forLanguageTag(lang) } catch (_: Exception) { Locale.US }

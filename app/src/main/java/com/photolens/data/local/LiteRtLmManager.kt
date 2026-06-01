@@ -50,6 +50,8 @@ class LiteRtLmManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val settingsDataStore: SettingsDataStore
 ) {
+    private val managerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
     // ── Engine ────────────────────────────────────────────────────────────────
     private var engine: Engine? = null
     private val initMutex = Mutex()
@@ -60,6 +62,7 @@ class LiteRtLmManager @Inject constructor(
 
     private var activeSession: Conversation? = null
     private var sessionMode: SessionMode = SessionMode.NONE
+    private var chatMessageCount = 0
 
     /**
      * ONE mutex governs the entire session lifecycle.
@@ -188,6 +191,7 @@ class LiteRtLmManager @Inject constructor(
         activeSession?.close()
         activeSession = null
         sessionMode = SessionMode.NONE
+        chatMessageCount = 0
 
         val adapter = getAdapter(model)
 
@@ -258,6 +262,12 @@ class LiteRtLmManager @Inject constructor(
 
         sessionMutex.withLock {
             openDescriptionSession(eng, currentModel, settings)
+        }
+    }
+
+    fun endChatSessionAsync() {
+        managerScope.launch {
+            endChatSession()
         }
     }
 
@@ -365,13 +375,20 @@ class LiteRtLmManager @Inject constructor(
                     com.photolens.data.model.ResponseLength.EXTREMELY_DETAILED -> "Reply with a comprehensive, exhaustive answer."
                 }
                 val effectivePrompt = "$prompt\n\n[$lengthInstruction Respond in language: ${settings.responseLanguage}.]"
-                val contents = Contents.of(
-                    Content.ImageFile(imagePath),
-                    Content.Text(effectivePrompt)
-                )
+                val contents = if (chatMessageCount == 0) {
+                    Contents.of(
+                        Content.ImageFile(imagePath),
+                        Content.Text(effectivePrompt)
+                    )
+                } else {
+                    Contents.of(
+                        Content.Text(effectivePrompt)
+                    )
+                }
                 session.sendMessageAsync(contents).collect { message ->
                     emit(StreamResult(message.toString(), null))
                 }
+                chatMessageCount++
                 emit(StreamResult(isDone = true))
             } finally {
                 pfd?.close()

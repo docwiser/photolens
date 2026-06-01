@@ -32,7 +32,9 @@ class PhotoRepository @Inject constructor(
     private val settingsDataStore: SettingsDataStore,
     private val liteRtLmManager: LiteRtLmManager
 ) {
-    private val transientPhotos = mutableMapOf<Long, Photo>()
+    private val transientPhotos = java.util.Collections.synchronizedMap(object : java.util.LinkedHashMap<Long, Photo>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: Map.Entry<Long, Photo>?): Boolean = size > 10
+    })
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // FIX: Bounded generation queue — capacity 1 means at most one pending request
@@ -100,7 +102,7 @@ class PhotoRepository @Inject constructor(
         val allPhotos = (mediaStorePhotos + transientPhotos.values + securePhotos).distinctBy { it.id }
         val mapped = allPhotos.map { photo -> mergeWithEntity(photo, descMap[photo.id]) }
         sortPhotos(mapped, settings)
-    }
+    }.flowOn(Dispatchers.IO)
 
     private fun sortPhotos(photos: List<Photo>, settings: AppSettings): List<Photo> {
         val comparator = when (settings.sortOption) {
@@ -260,7 +262,7 @@ class PhotoRepository @Inject constructor(
 
     suspend fun generateDescription(photoId: Long) {
         val photo = getPhoto(photoId) ?: return
-        if (photo.descriptionState == DescriptionState.GENERATING) return
+        if (photo.descriptionState == DescriptionState.GENERATING || photo.descriptionState == DescriptionState.GENERATED) return
 
         dao.upsert(PhotoDescriptionEntity(photoId = photoId, description = null, state = DescriptionState.GENERATING.name, categories = null))
 
@@ -349,34 +351,54 @@ class PhotoRepository @Inject constructor(
     // FIX: Cache the HEIC→JPEG conversion keyed by photoId so the same conversion
     // is never repeated within the same session. Previously every analyzePhoto call
     // decoded the HEIC from scratch even for the same photo.
-    private val heicCache = mutableMapOf<Long, Uri>()
+    private val aiCompatibleCache = mutableMapOf<Long, Uri>()
 
     private suspend fun ensureAiCompatibleUri(uri: Uri, photoId: Long, mimeType: String? = null, displayName: String? = null): Uri {
-        val actualMimeType = mimeType ?: context.contentResolver.getType(uri)
-        val actualDisplayName = displayName ?: uri.lastPathSegment
-        val isHeic = isHeif(uri, actualMimeType, actualDisplayName)
-        if (!isHeic) return uri
-
         // Return cached conversion if the file still exists.
-        heicCache[photoId]?.let { cached ->
+        aiCompatibleCache[photoId]?.let { cached ->
             val file = cached.path?.let { File(it) }
             if (file?.exists() == true) return cached
         }
 
         val converted = withContext(Dispatchers.IO) { convertToJpeg(uri, photoId) } ?: uri
-        if (converted != uri) heicCache[photoId] = converted
+        if (converted != uri) aiCompatibleCache[photoId] = converted
         return converted
     }
 
     private fun convertToJpeg(uri: Uri, photoId: Long): Uri? {
         return try {
             val cacheFile = File(context.cacheDir, "converted_${photoId}.jpg")
+            val options = android.graphics.BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
             context.contentResolver.openInputStream(uri)?.use { input ->
-                val bitmap = android.graphics.BitmapFactory.decodeStream(input)
+                android.graphics.BitmapFactory.decodeStream(input, null, options)
+            }
+            
+            val maxDimension = 1024
+            var inSampleSize = 1
+            if (options.outHeight > maxDimension || options.outWidth > maxDimension) {
+                val halfHeight = options.outHeight / 2
+                val halfWidth = options.outWidth / 2
+                while (halfHeight / inSampleSize >= maxDimension && halfWidth / inSampleSize >= maxDimension) {
+                    inSampleSize *= 2
+                }
+            }
+            
+            val decodeOptions = android.graphics.BitmapFactory.Options().apply {
+                this.inSampleSize = inSampleSize
+            }
+            val bitmap = context.contentResolver.openInputStream(uri)?.use { input ->
+                android.graphics.BitmapFactory.decodeStream(input, null, decodeOptions)
+            }
+            
+            if (bitmap != null) {
                 cacheFile.outputStream().use { output ->
                     bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, output)
                 }
                 FileProvider.getUriForFile(context, "${context.packageName}.provider", cacheFile)
+            } else {
+                null
             }
         } catch (e: Exception) {
             Log.e("PhotoRepository", "HEIC conversion failed", e)
@@ -449,7 +471,7 @@ class PhotoRepository @Inject constructor(
             try {
                 context.contentResolver.delete(photo.uri, null, null)
                 dao.delete(id)
-                heicCache.remove(id)
+                aiCompatibleCache.remove(id)
             } catch (e: Exception) { Log.e("PhotoRepository", "Delete failed for $id", e) }
         }
     }

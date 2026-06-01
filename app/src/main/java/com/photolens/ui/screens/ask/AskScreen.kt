@@ -244,7 +244,8 @@ fun AskScreen(
                             onShare = { shareText(context, message.content) },
                             onRegenerate = { viewModel.regenerateMessage(index) },
                             onOpenSettings = { onNavigate("settings") },
-                            onSegmentChange = { viewModel.playPageSound() }
+                            onSegmentChange = { viewModel.playPageSound() },
+                            enableAutoplay = settings.autoplayOnLoad && (index == uiState.messages.size - 1) && !message.isUser
                         )
                     }
                 }
@@ -368,7 +369,8 @@ fun ChatBubble(
     onShare: () -> Unit,
     onRegenerate: () -> Unit,
     onOpenSettings: () -> Unit,
-    onSegmentChange: () -> Unit
+    onSegmentChange: () -> Unit,
+    enableAutoplay: Boolean
 ) {
     val alignment = if (message.isUser) Alignment.End else Alignment.Start
     val containerColor = if (message.isUser) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant
@@ -416,6 +418,7 @@ fun ChatBubble(
                 ttsManager = ttsManager,
                 onOpenSettings = onOpenSettings,
                 onSegmentChange = onSegmentChange,
+                enableAutoplay = enableAutoplay,
                 modifier = Modifier.padding(top = 8.dp).fillMaxWidth(0.85f)
             )
         }

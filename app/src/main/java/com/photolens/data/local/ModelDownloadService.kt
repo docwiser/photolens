@@ -68,15 +68,26 @@ class ModelDownloadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             "CANCEL_DOWNLOAD" -> cancelDownload()
+            "START_DOWNLOAD" -> {
+                val modelId = intent.getStringExtra("model_id")
+                if (modelId != null) {
+                    val models = com.photolens.util.loadModels(this)
+                    val model = models.find { it.id == modelId }
+                    if (model != null) {
+                        startDownload(model)
+                    }
+                }
+            }
         }
         return START_NOT_STICKY
     }
 
     fun startDownload(model: JsonModel) {
         if (_progress.value.isDownloading) return
+        _progress.value = DownloadProgress(isDownloading = true, modelId = model.id)
+        startForeground(NOTIFICATION_ID, buildNotification(0, 0, model.name))
+
         downloadJob = serviceScope.launch {
-            _progress.value = DownloadProgress(isDownloading = true, modelId = model.id)
-            startForeground(NOTIFICATION_ID, buildNotification(0, 0, model.name))
 
             try {
                 val destFile = getTempFile(this@ModelDownloadService, model.filename)
