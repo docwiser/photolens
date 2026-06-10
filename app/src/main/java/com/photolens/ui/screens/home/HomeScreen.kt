@@ -41,6 +41,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.photolens.data.local.ModelDownloadService
 import com.photolens.data.model.*
+import com.photolens.ui.components.MarkdownBody
+import com.photolens.ui.components.parseMarkdown
 import com.photolens.ui.components.PhotoList
 import com.photolens.ui.Screen
 import com.photolens.util.*
@@ -742,7 +744,10 @@ private fun OcrBottomSheet(text: String?, isLoading: Boolean, onDismiss: () -> U
             if (isLoading && text == null) CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
             else {
                 val displayText = text ?: ""
-                Box(Modifier.fillMaxWidth().heightIn(max = 300.dp).verticalScroll(rememberScrollState()).background(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.shapes.small).padding(12.dp)) { Text(displayText, style = MaterialTheme.typography.bodyMedium) }
+                Box(Modifier.fillMaxWidth().heightIn(max = 300.dp).verticalScroll(rememberScrollState()).background(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.shapes.small).padding(12.dp)) {
+                    val elements = remember(displayText) { parseMarkdown(displayText) }
+                    MarkdownBody(elements = elements)
+                }
                 if (!isLoading && displayText.isNotBlank()) {
                     com.photolens.ui.components.ReaderComponent(text = displayText, settings = settings, ttsManager = viewModel.ttsManager, onOpenSettings = {}, modifier = Modifier.padding(top = 8.dp))
                 }

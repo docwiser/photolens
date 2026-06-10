@@ -285,43 +285,130 @@ class PhotoRepository @Inject constructor(
 
         if (!liteRtLmManager.isReady()) liteRtLmManager.initialize(settings)
 
-        val result = liteRtLmManager.analyzePhoto(processedUri, currentModel, settings)
+        var fullDesc = ""
+        try {
+            liteRtLmManager.streamFromDescriptionSession(
+                processedUri,
+                "Describe this photo in detail.",
+                settings
+            ).collect { res ->
+                if (!res.isDone) {
+                    fullDesc += res.text
+                    if (settings.enableStreaming) {
+                        val currentEntity = dao.getDescription(photo.id)
+                        dao.upsert(PhotoDescriptionEntity(
+                            photoId = photo.id,
+                            description = fullDesc,
+                            state = DescriptionState.GENERATING.name,
+                            categories = currentEntity?.categories,
+                            ocrText = currentEntity?.ocrText,
+                            isFavorite = currentEntity?.isFavorite ?: photo.isFavorite,
+                            isSecure = currentEntity?.isSecure ?: photo.isSecure,
+                            securePath = currentEntity?.securePath,
+                            originalUri = currentEntity?.originalUri,
+                            displayName = currentEntity?.displayName,
+                            dateTaken = currentEntity?.dateTaken,
+                            width = currentEntity?.width,
+                            height = currentEntity?.height,
+                            mimeType = currentEntity?.mimeType,
+                            bucketName = currentEntity?.bucketName,
+                            rotation = currentEntity?.rotation ?: photo.rotation
+                        ))
+                    }
+                }
+            }
+
+            val finalDesc = fullDesc.trim()
+            val currentEntity = dao.getDescription(photo.id)
+            dao.upsert(PhotoDescriptionEntity(
+                photoId = photo.id,
+                description = finalDesc,
+                state = DescriptionState.GENERATED.name,
+                categories = currentEntity?.categories,
+                ocrText = currentEntity?.ocrText,
+                isFavorite = currentEntity?.isFavorite ?: photo.isFavorite,
+                isSecure = currentEntity?.isSecure ?: photo.isSecure,
+                securePath = currentEntity?.securePath,
+                originalUri = currentEntity?.originalUri,
+                displayName = currentEntity?.displayName,
+                dateTaken = currentEntity?.dateTaken,
+                width = currentEntity?.width,
+                height = currentEntity?.height,
+                mimeType = currentEntity?.mimeType,
+                bucketName = currentEntity?.bucketName,
+                rotation = currentEntity?.rotation ?: photo.rotation
+            ))
+
+            if (settings.autoRunClassifier) {
+                classifyPhoto(photo.id)
+            }
+        } catch (e: Exception) {
+            Log.e("PhotoRepository", "Failed to generate description for ${photo.id}", e)
+            val currentEntity = dao.getDescription(photo.id)
+            dao.upsert(PhotoDescriptionEntity(
+                photoId = photo.id,
+                description = if (fullDesc.isNotBlank()) fullDesc.trim() else null,
+                state = DescriptionState.ERROR.name,
+                error = e.localizedMessage,
+                categories = currentEntity?.categories,
+                ocrText = currentEntity?.ocrText,
+                isFavorite = currentEntity?.isFavorite ?: photo.isFavorite,
+                isSecure = currentEntity?.isSecure ?: photo.isSecure,
+                securePath = currentEntity?.securePath,
+                originalUri = currentEntity?.originalUri,
+                displayName = currentEntity?.displayName,
+                dateTaken = currentEntity?.dateTaken,
+                width = currentEntity?.width,
+                height = currentEntity?.height,
+                mimeType = currentEntity?.mimeType,
+                bucketName = currentEntity?.bucketName,
+                rotation = currentEntity?.rotation ?: photo.rotation
+            ))
+        }
+    }
+
+    suspend fun classifyPhoto(photoId: Long) = withContext(Dispatchers.IO) {
+        val photo = getPhoto(photoId) ?: return@withContext
+        val settings = settingsDataStore.settings.first()
+        val models = loadModels(context)
+        val currentModel = models.find { it.id == settings.currentModelId } ?: models.first()
+        val processedUri = ensureAiCompatibleUri(photo.uri, photo.id, photo.mimeType, photo.displayName)
+
+        if (!liteRtLmManager.isReady()) liteRtLmManager.initialize(settings)
 
         try {
+            val result = liteRtLmManager.classifyPhoto(processedUri, currentModel, settings)
             val json = org.json.JSONObject(result.text)
-            var description = json.optString("description")
             val categoriesArray = json.optJSONArray("categories")
             val categoriesList = mutableListOf<String>()
             if (categoriesArray != null) {
-                for (i in 0 until categoriesArray.length()) categoriesList.add(categoriesArray.getString(i))
-            }
-
-            if (description.isBlank()) {
-                var fallbackDesc = ""
-                liteRtLmManager.streamFromDescriptionSession(
-                    processedUri,
-                    "Describe this photo concisely.",
-                    settings
-                ).collect { res ->
-                    if (!res.isDone) {
-                        fallbackDesc += res.text
-                        if (settings.enableStreaming) {
-                            dao.upsert(PhotoDescriptionEntity(photoId = photo.id, description = fallbackDesc, state = DescriptionState.GENERATING.name))
-                        }
-                    }
+                for (i in 0 until categoriesArray.length()) {
+                    categoriesList.add(categoriesArray.getString(i))
                 }
-                description = fallbackDesc.trim()
             }
 
+            val currentEntity = dao.getDescription(photoId)
             dao.upsert(PhotoDescriptionEntity(
-                photoId = photo.id, description = description, thoughts = result.thoughts,
-                categories = categoriesList.joinToString(","), state = DescriptionState.GENERATED.name
+                photoId = photoId,
+                description = currentEntity?.description ?: photo.description,
+                thoughts = result.thoughts ?: currentEntity?.thoughts,
+                categories = categoriesList.joinToString(","),
+                state = currentEntity?.state ?: DescriptionState.GENERATED.name,
+                ocrText = currentEntity?.ocrText,
+                isFavorite = currentEntity?.isFavorite ?: photo.isFavorite,
+                isSecure = currentEntity?.isSecure ?: photo.isSecure,
+                securePath = currentEntity?.securePath,
+                originalUri = currentEntity?.originalUri,
+                displayName = currentEntity?.displayName,
+                dateTaken = currentEntity?.dateTaken,
+                width = currentEntity?.width,
+                height = currentEntity?.height,
+                mimeType = currentEntity?.mimeType,
+                bucketName = currentEntity?.bucketName,
+                rotation = currentEntity?.rotation ?: photo.rotation
             ))
         } catch (e: Exception) {
-            dao.upsert(PhotoDescriptionEntity(
-                photoId = photo.id, description = result.text, thoughts = result.thoughts,
-                state = DescriptionState.GENERATED.name
-            ))
+            Log.e("PhotoRepository", "Failed to classify photo $photoId", e)
         }
     }
 
@@ -424,6 +511,22 @@ class PhotoRepository @Inject constructor(
     suspend fun updateFavorite(photoId: Long, isFavorite: Boolean) = dao.updateFavorite(photoId, isFavorite)
     fun toggleFavorite(photoId: Long, favorite: Boolean) { scope.launch { dao.updateFavorite(photoId, favorite) } }
 
+    private fun getFilePathFromUri(uri: Uri): String? {
+        if (uri.scheme == "file") return uri.path
+        val projection = arrayOf(MediaStore.MediaColumns.DATA)
+        try {
+            context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    if (idx != -1) return cursor.getString(idx)
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("PhotoRepository", "Failed to get file path from URI: $uri", e)
+        }
+        return null
+    }
+
     suspend fun updateSecure(photoId: Long, isSecure: Boolean) = withContext(Dispatchers.IO) {
         val photo = getPhoto(photoId) ?: return@withContext
         if (photo.isSecure == isSecure) return@withContext
@@ -432,13 +535,37 @@ class PhotoRepository @Inject constructor(
         if (isSecure) {
             val secureFile = File(secureDir, "${photo.id}_${photo.displayName}")
             try {
+                val originalPath = getFilePathFromUri(photo.uri)
                 context.contentResolver.openInputStream(photo.uri)?.use { input ->
                     secureFile.outputStream().use { output -> input.copyTo(output) }
                 }
-                context.contentResolver.delete(photo.uri, null, null)
-                val current = dao.getDescription(photoId) ?: PhotoDescriptionEntity(photoId = photoId, description = null, state = DescriptionState.NOT_GENERATED.name)
-                dao.upsert(current.copy(isSecure = true, originalUri = photo.uri.toString(), securePath = secureFile.absolutePath, displayName = photo.displayName, dateTaken = photo.dateTaken, width = photo.width, height = photo.height, mimeType = photo.mimeType, bucketName = photo.bucketName))
-            } catch (e: Exception) { Log.e("PhotoRepository", "Failed to secure photo", e) }
+                
+                var deleted = false
+                if (originalPath != null) {
+                    val f = File(originalPath)
+                    if (f.exists()) {
+                        deleted = f.delete()
+                    }
+                }
+                
+                try {
+                    context.contentResolver.delete(photo.uri, null, null)
+                    deleted = true
+                } catch (se: SecurityException) {
+                    Log.w("PhotoRepository", "ContentResolver delete failed, but physical delete status: $deleted", se)
+                }
+                
+                if (deleted) {
+                    val current = dao.getDescription(photoId) ?: PhotoDescriptionEntity(photoId = photoId, description = null, state = DescriptionState.NOT_GENERATED.name)
+                    dao.upsert(current.copy(isSecure = true, originalUri = photo.uri.toString(), securePath = secureFile.absolutePath, displayName = photo.displayName, dateTaken = photo.dateTaken, width = photo.width, height = photo.height, mimeType = photo.mimeType, bucketName = photo.bucketName))
+                } else {
+                    secureFile.delete()
+                    Log.e("PhotoRepository", "Could not delete original file to secure it")
+                }
+            } catch (e: Exception) { 
+                Log.e("PhotoRepository", "Failed to secure photo", e) 
+                secureFile.delete()
+            }
         } else {
             val secureFile = photo.uri.path?.let { File(it) }
             if (secureFile != null && secureFile.exists()) {

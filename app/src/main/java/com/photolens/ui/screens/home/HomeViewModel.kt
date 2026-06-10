@@ -257,10 +257,7 @@ class HomeViewModel @Inject constructor(
         viewModelScope.launch {
             _uiState.update { it.copy(isOcrLoading = true, ocrText = null, ocrPhoto = photo) }
             var fullText = ""
-            photoRepository.askQuestion(
-                photo.id, photo.uri,
-                "Detect and return all text written in this image (OCR). If no text is found, say 'No text detected'."
-            )
+            photoRepository.recognizeText(photo.id, photo.uri)
                 .catch { e -> _uiState.update { it.copy(isOcrLoading = false, ocrText = "Error: ${e.localizedMessage}") } }
                 .collect { chunk ->
                     fullText += chunk

@@ -10,7 +10,9 @@ import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.*
+import android.os.Environment
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -23,6 +25,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.google.accompanist.permissions.*
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import com.photolens.data.local.LiteRtLmManager
 import com.photolens.data.local.PhotoDescriptionDao
@@ -52,6 +57,8 @@ class MainActivity : FragmentActivity() {
 
     private val _sharedUri = mutableStateOf<Uri?>(null)
     private val _sharedUris = mutableStateOf<List<Uri>>(emptyList())
+    private val _navigateToAsk = mutableStateOf(false)
+    private val _navigateToModelConfig = mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -81,9 +88,17 @@ class MainActivity : FragmentActivity() {
                 appTheme = settings?.theme ?: AppTheme.SYSTEM,
                 accentColor = settings?.accentColor ?: AccentColor.DYNAMIC
             ) {
-                PhotoLensPermissionGate(settingsDataStore, _sharedUri.value, _sharedUris.value) {
+                PhotoLensPermissionGate(
+                    settingsDataStore = settingsDataStore,
+                    sharedUri = _sharedUri.value,
+                    sharedUris = _sharedUris.value,
+                    navigateToAsk = _navigateToAsk.value,
+                    navigateToModelConfig = _navigateToModelConfig.value
+                ) {
                     _sharedUri.value = null
                     _sharedUris.value = emptyList()
+                    _navigateToAsk.value = false
+                    _navigateToModelConfig.value = false
                 }
             }
         }
@@ -95,6 +110,11 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun handleIntent(intent: Intent) {
+        val toAsk = intent.getBooleanExtra("navigate_to_ask", false)
+        val toModelConfig = intent.getBooleanExtra("navigate_to_model_config", false)
+        _navigateToAsk.value = toAsk
+        _navigateToModelConfig.value = toModelConfig
+
         when (intent.action) {
             Intent.ACTION_VIEW -> {
                 intent.data?.let { uri ->
@@ -150,6 +170,8 @@ private fun PhotoLensPermissionGate(
     settingsDataStore: SettingsDataStore,
     sharedUri: Uri?,
     sharedUris: List<Uri>,
+    navigateToAsk: Boolean,
+    navigateToModelConfig: Boolean,
     onSharedUriHandled: () -> Unit
 ) {
     val permissions = buildList {
@@ -167,6 +189,32 @@ private fun PhotoLensPermissionGate(
     val permissionState = rememberMultiplePermissionsState(permissions)
     val settings by settingsDataStore.settings.collectAsState(initial = null)
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    var hasAllFilesAccess by remember {
+        mutableStateOf(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
+            } else {
+                true
+            }
+        )
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasAllFilesAccess = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Environment.isExternalStorageManager()
+                } else {
+                    true
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LaunchedEffect(settings?.hasRequestedPermissions) {
         val hasRequested = settings?.hasRequestedPermissions ?: false
@@ -176,19 +224,37 @@ private fun PhotoLensPermissionGate(
         }
     }
 
+    val needsAllFilesAccess = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !hasAllFilesAccess
+
     when {
-        permissionState.allPermissionsGranted -> {
-            PhotoLensNavGraph(sharedUri, sharedUris, onSharedUriHandled)
+        permissionState.allPermissionsGranted && !needsAllFilesAccess -> {
+            PhotoLensNavGraph(
+                sharedUri = sharedUri,
+                sharedUris = sharedUris,
+                navigateToAsk = navigateToAsk,
+                navigateToModelConfig = navigateToModelConfig,
+                onSharedUriHandled = onSharedUriHandled
+            )
         }
         else -> {
-            val context = LocalContext.current
             val isPermanentlyDenied = settings?.hasRequestedPermissions == true &&
                     permissionState.permissions.any { it.status.isPermanentlyDenied() }
 
             PermissionRationaleScreen(
                 isPermanentlyDenied = isPermanentlyDenied,
+                needsAllFilesAccess = needsAllFilesAccess,
                 onAction = {
-                    if (isPermanentlyDenied) {
+                    if (needsAllFilesAccess) {
+                        try {
+                            val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                                data = Uri.parse("package:${context.packageName}")
+                            }
+                            context.startActivity(intent)
+                        } catch (e: Exception) {
+                            val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                            context.startActivity(intent)
+                        }
+                    } else if (isPermanentlyDenied) {
                         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                             data = Uri.fromParts("package", context.packageName, null)
                         }
@@ -204,22 +270,36 @@ private fun PhotoLensPermissionGate(
 }
 
 @Composable
-private fun PermissionRationaleScreen(isPermanentlyDenied: Boolean, onAction: () -> Unit) {
+private fun PermissionRationaleScreen(
+    isPermanentlyDenied: Boolean,
+    needsAllFilesAccess: Boolean,
+    onAction: () -> Unit
+) {
     Surface(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier.fillMaxSize().padding(32.dp).semantics { contentDescription = "Permission required screen" },
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(72.dp), tint = MaterialTheme.colorScheme.primary)
+            Icon(
+                imageVector = if (needsAllFilesAccess) Icons.Default.Folder else Icons.Default.PhotoLibrary,
+                contentDescription = null,
+                modifier = Modifier.size(72.dp),
+                tint = MaterialTheme.colorScheme.primary
+            )
             Spacer(Modifier.height(24.dp))
-            Text("Photos Permission Needed", style = MaterialTheme.typography.headlineSmall, textAlign = TextAlign.Center, modifier = Modifier.semantics { heading() })
+            Text(
+                text = if (needsAllFilesAccess) "All Files Access Needed" else "Photos Permission Needed",
+                style = MaterialTheme.typography.headlineSmall,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.semantics { heading() }
+            )
             Spacer(Modifier.height(12.dp))
             Text(
-                if (isPermanentlyDenied) {
-                    "Photos permission was permanently denied. Please open Settings and grant the permission to use PhotoLens."
-                } else {
-                    "PhotoLens needs access to your photos to display your gallery and generate AI descriptions."
+                text = when {
+                    needsAllFilesAccess -> "PhotoLens needs All Files Access permission to move and secure photos in your collections."
+                    isPermanentlyDenied -> "Photos permission was permanently denied. Please open Settings and grant the permission to use PhotoLens."
+                    else -> "PhotoLens needs access to your photos to display your gallery and generate AI descriptions."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 textAlign = TextAlign.Center,
@@ -227,7 +307,7 @@ private fun PermissionRationaleScreen(isPermanentlyDenied: Boolean, onAction: ()
             )
             Spacer(Modifier.height(24.dp))
             Button(onClick = onAction, modifier = Modifier.fillMaxWidth()) {
-                Text(if (isPermanentlyDenied) "Open Settings" else "Grant Permission")
+                Text(if (isPermanentlyDenied || needsAllFilesAccess) "Open Settings" else "Grant Permission")
             }
         }
     }

@@ -35,6 +35,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
 import kotlinx.coroutines.launch
 import com.photolens.data.model.*
+import com.photolens.ui.components.MarkdownBody
+import com.photolens.ui.components.parseMarkdown
 import com.photolens.ui.components.ReasoningBlock
 import com.photolens.util.*
 
@@ -158,9 +160,11 @@ fun PhotoScreen(
                             context = context,
                             settings = settings,
                             viewModel = viewModel,
+                            isCategorizing = uiState.isCategorizing,
                             onGenerate = viewModel::generateDescription,
                             onRegenerate = viewModel::regenerateDescription,
-                            onCancel = viewModel::cancelGeneration
+                            onCancel = viewModel::cancelGeneration,
+                            onCategorize = viewModel::categorizePhoto
                         )
 
                         if (!photo.ocrText.isNullOrBlank()) {
@@ -307,9 +311,11 @@ private fun DescriptionPanel(
     context: Context,
     settings: AppSettings,
     viewModel: PhotoViewModel,
+    isCategorizing: Boolean,
     onGenerate: () -> Unit,
     onRegenerate: () -> Unit,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    onCategorize: () -> Unit
 ) {
     Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
         when (photo.descriptionState) {
@@ -345,7 +351,8 @@ private fun DescriptionPanel(
                     Row(verticalAlignment = Alignment.Top, modifier = Modifier.fillMaxWidth()) {
                         Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp).padding(top = 2.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text(text = description, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                        val elements = remember(description) { parseMarkdown(description) }
+                        MarkdownBody(elements = elements, modifier = Modifier.weight(1f))
                     }
 
                     com.photolens.ui.components.ReaderComponent(
@@ -405,6 +412,20 @@ private fun DescriptionPanel(
                             Spacer(Modifier.width(4.dp))
                             Text("Retry", maxLines = 1)
                         }
+                        OutlinedButton(
+                            onClick = onCategorize,
+                            enabled = !isCategorizing,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 4.dp)
+                        ) {
+                            if (isCategorizing) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Default.Category, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Categorise", maxLines = 1)
+                            }
+                        }
                     }
                 }
             }
@@ -462,7 +483,8 @@ private fun OcrPanel(text: String, context: Context) {
         }
         Spacer(Modifier.height(8.dp))
         Box(modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.shapes.small).padding(12.dp)) {
-            Text(text, style = MaterialTheme.typography.bodySmall)
+            val elements = remember(text) { parseMarkdown(text) }
+            MarkdownBody(elements = elements)
         }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -587,7 +609,8 @@ private fun OcrBottomSheet(text: String?, isLoading: Boolean, onDismiss: () -> U
             } else {
                 val displayText = text ?: ""
                 Box(modifier = Modifier.fillMaxWidth().heightIn(max = 300.dp).verticalScroll(rememberScrollState()).background(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.shapes.small).padding(12.dp)) {
-                    Text(displayText, style = MaterialTheme.typography.bodyMedium)
+                    val elements = remember(displayText) { parseMarkdown(displayText) }
+                    MarkdownBody(elements = elements)
                 }
 
                 if (isLoading) {

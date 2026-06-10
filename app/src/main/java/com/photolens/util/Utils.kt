@@ -48,6 +48,47 @@ fun formatEta(seconds: Long): String = when {
     else -> "${seconds / 3600}h ${(seconds % 3600) / 60}m remaining"
 }
 
+fun stripMarkdown(text: String?): String {
+    if (text.isNullOrBlank()) return ""
+    var result = text
+    
+    // Remove code blocks
+    result = result.replace(Regex("""```[a-zA-Z]*\n?([\s\S]*?)```"""), "$1")
+    
+    // Remove accordions: {(Title)(Content)} -> Title: Content
+    result = result.replace(Regex("""\{\((.*?)\)\((.*?)\)\}""", RegexOption.DOT_MATCHES_ALL), "$1: $2")
+    
+    // Remove images: ![alt](url) -> alt
+    result = result.replace(Regex("""!\[(.*?)]\((.*?)\)"""), "$1")
+    
+    // Remove links: [text](url) -> text
+    result = result.replace(Regex("""\[(.*?)]\((.*?)\)"""), "$1")
+    
+    // Remove headers: # text -> text
+    result = result.replace(Regex("""(?m)^#{1,6}\s+(.*)"""), "$1")
+    
+    // Remove list markers at the start of lines: - item or * item or 1. item
+    result = result.replace(Regex("""(?m)^[\s]*[-*+]\s+(.*)"""), "$1")
+    result = result.replace(Regex("""(?m)^[\s]*\d+\.\s+(.*)"""), "$1")
+    
+    // Remove bold/italic: **text** or __text__ -> text, *text* or _text_ -> text
+    result = result.replace(Regex("""\*\*(.*?)\*\*"""), "$1")
+    result = result.replace(Regex("""__(.*?)__"""), "$1")
+    result = result.replace(Regex("""\*(.*?)\*"""), "$1")
+    result = result.replace(Regex("""_(.*?)_"""), "$1")
+    
+    // Remove strikethrough: ~~text~~ -> text
+    result = result.replace(Regex("""~~(.*?)~~"""), "$1")
+    
+    // Remove inline code: `text` -> text
+    result = result.replace(Regex("""`(.*?)`"""), "$1")
+    
+    // Remove horizontal rules
+    result = result.replace(Regex("""(?m)^[\s]*[-*_]{3,}[\s]*$"""), "")
+    
+    return result.trim()
+}
+
 fun buildPhotoContentDescription(photo: Photo): String {
     val datetime = formatPhotoDate(photo.dateTaken)
     val collectionOrDevice = if (photo.bucketName.isNotBlank()) photo.bucketName else android.os.Build.MODEL
@@ -58,14 +99,14 @@ fun buildPhotoContentDescription(photo: Photo): String {
         DescriptionState.NOT_GENERATED -> 
             "Photo taken at $datetime in $collectionOrDevice$locationPart. description not generated"
         DescriptionState.GENERATING -> {
-            val partial = photo.description ?: ""
+            val partial = stripMarkdown(photo.description ?: "")
             if (partial.isNotBlank()) "Photo taken at $datetime in $collectionOrDevice$locationPart. description generating: $partial"
             else "Photo taken at $datetime in $collectionOrDevice$locationPart. description generating"
         }
         DescriptionState.ERROR -> 
             "Photo taken at $datetime in $collectionOrDevice$locationPart. error"
         DescriptionState.GENERATED -> {
-            val desc = photo.description ?: ""
+            val desc = stripMarkdown(photo.description ?: "")
             "photo. $desc $datetime in $collectionOrDevice$locationPart"
         }
     }

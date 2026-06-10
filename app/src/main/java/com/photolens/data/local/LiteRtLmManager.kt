@@ -72,10 +72,8 @@ class LiteRtLmManager @Inject constructor(
 
     // ── Tool set for photo analysis ───────────────────────────────────────────
     private class PhotoAnalysisToolSet : ToolSet {
-        @Tool(description = "Provides detailed structured analysis of a photo.")
+        @Tool(description = "Provides detailed structured analysis of a photo to categorize it.")
         fun analyze_photo(
-            @ToolParam(description = "A natural, concise description of the photo (under 3 sentences).")
-            description: String,
             @ToolParam(description = "List of categories. Allowed: Nature, People, Food, Documents, Travel, Architecture, Pets, Sports, Other.")
             categories: List<String>,
             @ToolParam(description = "List of 3-5 relevant keywords or tags for the photo.")
@@ -83,7 +81,9 @@ class LiteRtLmManager @Inject constructor(
             @ToolParam(description = "Perceived mood or atmosphere (e.g., Happy, Gloomy, Energetic, Peaceful).")
             mood: String,
             @ToolParam(description = "Brief technical quality assessment (e.g., well-lit, blurry, sharp, overexposed).")
-            technicalQuality: String
+            technicalQuality: String,
+            @ToolParam(description = "Optional description if needed.")
+            description: String? = null
         ): Map<String, String> = mapOf("status" to "success")
     }
 
@@ -152,7 +152,8 @@ class LiteRtLmManager @Inject constructor(
     private fun openDescriptionSession(
         eng: Engine,
         model: JsonModel,
-        settings: com.photolens.data.model.AppSettings
+        settings: com.photolens.data.model.AppSettings,
+        includeTools: Boolean = false
     ) {
         activeSession?.close()
         activeSession = null
@@ -171,7 +172,7 @@ class LiteRtLmManager @Inject constructor(
                 temperature = settings.temperature.toDouble()
             ),
             systemInstruction = systemInstruction,
-            tools = if (model.toolCall) listOf(tool(PhotoAnalysisToolSet())) else null
+            tools = if (includeTools && model.toolCall) listOf(tool(PhotoAnalysisToolSet())) else null
         )
         // Only one createConversation call happens at a time; the previous session
         // was closed above before this line executes.
@@ -272,32 +273,24 @@ class LiteRtLmManager @Inject constructor(
     }
 
     /**
-     * Analyse a photo. Uses the DESCRIPTION session.
-     * If the session is currently in CHAT mode this call will wait on sessionMutex
-     * until the chat session ends — it will NOT try to create a second session.
+     * Categorize and analyze a photo. Uses the DESCRIPTION session with classification tools registered.
      */
-    suspend fun analyzePhoto(
+    suspend fun classifyPhoto(
         photoUri: Uri,
         model: JsonModel,
-        settings: com.photolens.data.model.AppSettings,
-        includeThoughts: Boolean? = null
+        settings: com.photolens.data.model.AppSettings
     ): AnalysisResult {
         ensureReady()
 
         return sessionMutex.withLock {
-            // If the session was switched to CHAT (user opened AskScreen during a
-            // background generation run), we cannot use it for description.
-            // Throw a clear error so PhotoRepository can mark the photo as NOT_GENERATED
-            // rather than silently corrupting the chat session.
             if (sessionMode != SessionMode.DESCRIPTION) {
-                throw IllegalStateException("Cannot analyse photo while chat session is active. Retry after AskScreen is closed.")
+                throw IllegalStateException("Cannot run classifier while chat is active.")
             }
 
             val eng = engine ?: throw IllegalStateException("Engine not initialised.")
 
-            // Reset the session for each photo so previous conversation history never
-            // biases or slows down the current analysis.
-            openDescriptionSession(eng, model, settings)
+            // Reset the session for each photo with categorization tools registered.
+            openDescriptionSession(eng, model, settings, includeTools = true)
 
             val session = activeSession
                 ?: throw IllegalStateException("Description session not initialised.")
@@ -305,20 +298,7 @@ class LiteRtLmManager @Inject constructor(
             withContext(Dispatchers.IO) {
                 var pfd: ParcelFileDescriptor? = null
                 try {
-                    val lengthInstruction = when (settings.responseLength) {
-                        ResponseLength.BRIEF -> "Provide a brief, one-sentence description focusing on the main subject."
-                        ResponseLength.BALANCED -> "Provide a descriptive, balanced output for the main subject and the background (under 3 sentences)."
-                        ResponseLength.DETAILED -> "Provide a detailed, step-by-step description of each subject in the image."
-                        ResponseLength.EXTREMELY_DETAILED -> "Provide an extremely detailed, full-pass description of every element in the image for best-in-class understanding."
-                    }
-                    val languageInstruction = "Response in language code: ${settings.responseLanguage}."
-                    val detailInstruction = if (settings.provideTechnicalDetails)
-                        "Include technical details like lighting, resolution, and quality if relevant." else ""
-
-                    val basePrompt = if (model.toolCall)
-                        "Analyze this photo using the analyze_photo tool. $lengthInstruction $languageInstruction $detailInstruction"
-                    else "$lengthInstruction $languageInstruction $detailInstruction"
-
+                    val prompt = "Categorize this photo using the analyze_photo tool. Determine the categories, tags, mood, and technical quality."
                     val imagePath = if (photoUri.scheme == "file") {
                         photoUri.path ?: throw IllegalArgumentException("Invalid path")
                     } else {
@@ -327,7 +307,7 @@ class LiteRtLmManager @Inject constructor(
                         "/proc/self/fd/${pfd.fd}"
                     }
 
-                    val contents = Contents.of(*getAdapter(model).buildAnalysisContent(imagePath, basePrompt).toTypedArray())
+                    val contents = Contents.of(*getAdapter(model).buildAnalysisContent(imagePath, prompt).toTypedArray())
                     val response = session.sendMessage(contents)
                     val processedText = getAdapter(model).processResponse(response.toString().trim(), response.toolCalls)
                     AnalysisResult(processedText, null)
@@ -375,16 +355,10 @@ class LiteRtLmManager @Inject constructor(
                     com.photolens.data.model.ResponseLength.EXTREMELY_DETAILED -> "Reply with a comprehensive, exhaustive answer."
                 }
                 val effectivePrompt = "$prompt\n\n[$lengthInstruction Respond in language: ${settings.responseLanguage}.]"
-                val contents = if (chatMessageCount == 0) {
-                    Contents.of(
-                        Content.ImageFile(imagePath),
-                        Content.Text(effectivePrompt)
-                    )
-                } else {
-                    Contents.of(
-                        Content.Text(effectivePrompt)
-                    )
-                }
+                val contents = Contents.of(
+                    Content.ImageFile(imagePath),
+                    Content.Text(effectivePrompt)
+                )
                 session.sendMessageAsync(contents).collect { message ->
                     emit(StreamResult(message.toString(), null))
                 }

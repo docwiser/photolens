@@ -10,6 +10,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.photolens.data.local.*
 import com.photolens.data.local.ModelDownloadService.LocalBinder
+import android.net.Uri
 import com.photolens.data.model.*
 import com.photolens.util.*
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -155,6 +156,49 @@ class ModelConfigViewModel @Inject constructor(
                     e.printStackTrace()
                 }
             }
+        }
+    }
+
+    fun importModel(model: JsonModel, uri: Uri) {
+        viewModelScope.launch {
+            _uiState.update { state ->
+                state.copy(models = state.models.map { status ->
+                    if (status.model.id == model.id) {
+                        status.copy(downloadStatus = ModelDownloadStatus.DOWNLOADING, downloadedBytes = 0, totalBytes = 1)
+                    } else status
+                })
+            }
+            withContext(Dispatchers.IO) {
+                try {
+                    val destFile = ModelDownloadService.getModelFile(context, model.filename)
+                    val tempFile = ModelDownloadService.getTempFile(context, model.filename)
+                    if (destFile.exists()) destFile.delete()
+                    if (tempFile.exists()) tempFile.delete()
+
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        tempFile.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    if (tempFile.exists() && tempFile.length() > 1_000_000L) {
+                        if (!tempFile.renameTo(destFile)) {
+                            throw java.io.IOException("Failed to finalize imported model file")
+                        }
+                    } else {
+                        throw java.io.IOException("Imported file is too small or invalid")
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    _uiState.update { state ->
+                        state.copy(models = state.models.map { status ->
+                            if (status.model.id == model.id) {
+                                status.copy(downloadStatus = ModelDownloadStatus.ERROR, errorMessage = e.message ?: "Import failed")
+                            } else status
+                        })
+                    }
+                }
+            }
+            loadModelsAndCheckStatus()
         }
     }
 

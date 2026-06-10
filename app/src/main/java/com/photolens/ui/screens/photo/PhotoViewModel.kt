@@ -25,7 +25,8 @@ data class PhotoUiState(
     val rotation: Float = 0f,
     val isOcrLoading: Boolean = false,
     val ocrText: String? = null,
-    val similarPhotos: List<Photo> = emptyList()
+    val similarPhotos: List<Photo> = emptyList(),
+    val isCategorizing: Boolean = false
 )
 
 @HiltViewModel
@@ -119,6 +120,8 @@ class PhotoViewModel @Inject constructor(
                 } else if (updated?.descriptionState == DescriptionState.ERROR) {
                     soundManager.stopProcessingLoop()
                     this.cancel()
+                } else if (updated?.descriptionState == DescriptionState.GENERATING && !updated.description.isNullOrBlank()) {
+                    soundManager.stopProcessingLoop()
                 }
             }
         }
@@ -168,6 +171,18 @@ class PhotoViewModel @Inject constructor(
         val photo = _uiState.value.photo ?: return
         viewModelScope.launch {
             photoRepository.moveToAlbum(photo.id, albumName)
+        }
+    }
+
+    fun categorizePhoto() {
+        val photo = _uiState.value.photo ?: return
+        _uiState.update { it.copy(isCategorizing = true) }
+        viewModelScope.launch {
+            try {
+                photoRepository.classifyPhoto(photo.id)
+            } finally {
+                _uiState.update { it.copy(isCategorizing = false) }
+            }
         }
     }
 

@@ -6,4 +6,16 @@
     <style name="Theme.PhotoLens.AppCompat" parent="Theme.AppCompat.DayNight.DarkActionBar">
         <!-- Customize the theme here if needed -->
     </style>
+
+    <!-- Translucent Overlay Theme for Accessibility dialogs and sheets -->
+    <style name="Theme.PhotoLens.AccessibilityOverlay" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
 </resources>

@@ -54,10 +54,13 @@ import com.google.accompanist.permissions.ExperimentalPermissionsApi
 import com.google.accompanist.permissions.isGranted
 import com.google.accompanist.permissions.rememberPermissionState
 import com.google.accompanist.permissions.shouldShowRationale
+import com.photolens.ui.components.MarkdownBody
+import com.photolens.ui.components.parseMarkdown
 import com.photolens.ui.components.ReasoningBlock
 import com.photolens.ui.components.ReaderComponent
 import com.photolens.ui.screens.home.NewPhotoBottomSheet
 import com.photolens.util.shareText
+import com.photolens.util.stripMarkdown
 import com.photolens.util.TtsManager
 import kotlinx.coroutines.launch
 import java.io.File
@@ -380,11 +383,7 @@ fun ChatBubble(
     val speakerLabel = if (message.isUser) "You said: " else "AI said: "
 
     Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .semantics(mergeDescendants = true) {
-                contentDescription = "$speakerLabel ${message.content}, message ${index + 1} of $total"
-            },
+        modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = alignment
     ) {
         if (!message.isUser && !message.thoughts.isNullOrEmpty()) {
@@ -392,7 +391,12 @@ fun ChatBubble(
         }
 
         Box(modifier = Modifier.clip(shape).background(containerColor).padding(horizontal = 12.dp, vertical = 8.dp)) {
-            Text(text = message.content, color = contentColor, style = MaterialTheme.typography.bodyLarge)
+            if (message.isUser) {
+                Text(text = message.content, color = contentColor, style = MaterialTheme.typography.bodyLarge)
+            } else {
+                val elements = remember(message.content) { parseMarkdown(message.content) }
+                MarkdownBody(elements = elements)
+            }
         }
 
         if (!message.isUser && !message.isStreaming) {

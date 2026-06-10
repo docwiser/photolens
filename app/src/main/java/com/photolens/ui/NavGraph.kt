@@ -26,17 +26,26 @@ import com.photolens.ui.screens.list.ListScreen
 fun PhotoLensNavGraph(
     sharedUri: Uri? = null,
     sharedUris: List<Uri> = emptyList(),
+    navigateToAsk: Boolean = false,
+    navigateToModelConfig: Boolean = false,
     onSharedUriHandled: () -> Unit = {}
 ) {
     val navController = rememberNavController()
     val context = LocalContext.current
 
-    LaunchedEffect(sharedUri, sharedUris) {
+    LaunchedEffect(sharedUri, sharedUris, navigateToAsk, navigateToModelConfig) {
         if (sharedUri != null) {
-            navController.navigate(Screen.Photo.createRoute(uri = sharedUri.toString()))
+            if (navigateToAsk) {
+                navController.navigate(Screen.Ask.createRoute(sharedUri.toString()))
+            } else {
+                navController.navigate(Screen.Photo.createRoute(uri = sharedUri.toString()))
+            }
             onSharedUriHandled()
         } else if (sharedUris.isNotEmpty()) {
             navController.navigate(Screen.List.createRoute("Shared Photos"))
+            onSharedUriHandled()
+        } else if (navigateToModelConfig) {
+            navController.navigate(Screen.ModelConfig.route)
             onSharedUriHandled()
         }
     }

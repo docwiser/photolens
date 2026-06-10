@@ -23,6 +23,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.photolens.data.model.AppSettings
 import com.photolens.data.model.ReadMode
 import com.photolens.util.TtsManager
+import com.photolens.util.stripMarkdown
 
 @Composable
 fun ReaderComponent(
@@ -35,7 +36,7 @@ fun ReaderComponent(
     modifier: Modifier = Modifier
 ) {
     val segments = remember(text, settings.readMode, settings.charChunkSize) {
-        splitByReadMode(text, settings.readMode, settings.charChunkSize)
+        splitByReadMode(stripMarkdown(text), settings.readMode, settings.charChunkSize)
     }
 
     // currentSegIdx is a MutableState so lambdas that capture it always see the

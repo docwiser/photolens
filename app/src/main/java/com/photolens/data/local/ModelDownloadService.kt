@@ -48,11 +48,28 @@ class ModelDownloadService : Service() {
         const val CHANNEL_ID = "model_download_channel"
         const val NOTIFICATION_ID = 1001
 
+        fun getModelDir(context: Context): File {
+            val downloadsDir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
+            val publicDir = File(downloadsDir, "PhotoLens/models")
+            return try {
+                if (!publicDir.exists()) {
+                    publicDir.mkdirs()
+                }
+                if (publicDir.exists() && publicDir.canWrite()) {
+                    publicDir
+                } else {
+                    context.filesDir
+                }
+            } catch (e: Exception) {
+                context.filesDir
+            }
+        }
+
         fun getModelFile(context: Context, filename: String): File =
-            File(context.filesDir, filename)
+            File(getModelDir(context), filename)
 
         fun getTempFile(context: Context, filename: String): File =
-            File(context.filesDir, "$filename.tmp")
+            File(getModelDir(context), "$filename.tmp")
 
         fun isModelDownloaded(context: Context, filename: String): Boolean =
             getModelFile(context, filename).exists() && getModelFile(context, filename).length() > 1_000_000L && !getTempFile(context, filename).exists()

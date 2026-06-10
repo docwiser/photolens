@@ -2,6 +2,8 @@ package com.photolens.ui.screens.modelconfig
 
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -31,6 +33,16 @@ fun ModelConfigScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scrollState = rememberScrollState()
+
+    var modelToImport by remember { mutableStateOf<JsonModel?>(null) }
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null && modelToImport != null) {
+            viewModel.importModel(modelToImport!!, uri)
+            modelToImport = null
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -67,7 +79,11 @@ fun ModelConfigScreen(
                     onVisitRepo = {
                         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(modelStatus.model.baseUrl)))
                     },
-                    onContactSupport = { onNavigate("help_support") }
+                    onContactSupport = { onNavigate("help_support") },
+                    onImport = {
+                        modelToImport = modelStatus.model
+                        filePickerLauncher.launch("*/*")
+                    }
                 )
                 Spacer(Modifier.height(12.dp))
             }
@@ -110,7 +126,8 @@ fun ModelItem(
     onDelete: () -> Unit,
     onSelect: () -> Unit,
     onVisitRepo: () -> Unit,
-    onContactSupport: () -> Unit
+    onContactSupport: () -> Unit,
+    onImport: () -> Unit
 ) {
     val model = status.model
     val isSelected = currentModelId == model.id
@@ -183,13 +200,20 @@ fun ModelItem(
 
             Spacer(Modifier.height(12.dp))
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(onClick = onVisitRepo, modifier = Modifier.weight(1f)) {
-                    Text("Visit Model Repository (Opens in browser)", style = MaterialTheme.typography.labelSmall)
+                    Text("Visit Repo", style = MaterialTheme.typography.labelSmall)
                 }
 
                 when (status.downloadStatus) {
                     ModelDownloadStatus.NOT_DOWNLOADED, ModelDownloadStatus.ERROR -> {
+                        OutlinedButton(
+                            onClick = onImport,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Import", style = MaterialTheme.typography.labelSmall)
+                        }
+
                         Button(
                             onClick = {
                                 when {
@@ -199,21 +223,27 @@ fun ModelItem(
                                 }
                             },
                             modifier = Modifier.weight(1f)
-                        ) { Text("Download") }
+                        ) {
+                            Text("Download", style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                     ModelDownloadStatus.DOWNLOADING -> {
                         Button(
                             onClick = onCancel,
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                        ) { Text("Cancel") }
+                        ) {
+                            Text("Cancel", style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                     ModelDownloadStatus.DOWNLOADED -> {
                         OutlinedButton(
                             onClick = onDelete,
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                        ) { Text("Delete") }
+                        ) {
+                            Text("Delete", style = MaterialTheme.typography.labelSmall)
+                        }
                     }
                 }
             }
