@@ -1,15 +1,15 @@
 package com.photolens.ui
 
-import java.net.URLEncoder
-import java.nio.charset.StandardCharsets
+import android.net.Uri
 
+/**
+ * Navigation routes. Arguments are encoded exactly once here with [Uri.encode]; Navigation decodes
+ * them once, so screens read them verbatim.
+ */
 sealed class Screen(val route: String) {
     object Home : Screen("home")
-    object Photo : Screen("photo/{photoId}?uri={uri}") {
-        fun createRoute(photoId: Long? = null, uri: String? = null): String {
-            val encodedUri = uri?.let { URLEncoder.encode(it, StandardCharsets.UTF_8.toString()) } ?: ""
-            return "photo/${photoId ?: -1}?uri=$encodedUri"
-        }
+    object Photo : Screen("photo/{photoId}") {
+        fun createRoute(photoId: Long) = "photo/$photoId"
     }
     object Settings : Screen("settings")
     object ModelConfig : Screen("model_config")
@@ -18,16 +18,11 @@ sealed class Screen(val route: String) {
     object PrivacyPolicy : Screen("privacy_policy")
     object Terms : Screen("terms")
     object OssLicenses : Screen("oss_licenses")
-    object List : Screen("list/{collectionName}") {
-        fun createRoute(collectionName: String): String {
-            val encodedName = URLEncoder.encode(collectionName, StandardCharsets.UTF_8.toString())
-            return "list/$encodedName"
-        }
+    object List : Screen("list/{collectionName}?secure={secure}") {
+        fun createRoute(collectionName: String, secure: Boolean = false) =
+            "list/${Uri.encode(collectionName)}?secure=$secure"
     }
-    object Ask : Screen("ask?uri={uri}") {
-        fun createRoute(uri: String): String {
-            val encodedUri = URLEncoder.encode(uri, StandardCharsets.UTF_8.toString())
-            return "ask?uri=$encodedUri"
-        }
+    object Ask : Screen("ask?ids={ids}") {
+        fun createRoute(photoIds: kotlin.collections.List<Long>) = "ask?ids=${Uri.encode(photoIds.joinToString(","))}"
     }
 }

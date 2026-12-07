@@ -4,18 +4,20 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
-import android.os.Build
+import android.net.Uri
 import android.os.IBinder
+import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.photolens.data.local.*
 import com.photolens.data.local.ModelDownloadService.LocalBinder
-import android.net.Uri
 import com.photolens.data.model.*
 import com.photolens.util.*
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import javax.inject.Inject
 
@@ -23,7 +25,8 @@ data class ModelConfigUiState(
     val models: List<ModelStatus> = emptyList(),
     val settings: AppSettings = AppSettings(),
     val downloadProgress: DownloadProgress = DownloadProgress(),
-    val systemRamMb: Int = 0
+    val systemRamMb: Int = 0,
+    val switchingModel: Boolean = false
 )
 
 @HiltViewModel
@@ -36,23 +39,33 @@ class ModelConfigViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(ModelConfigUiState(systemRamMb = getSystemRam(context)))
     val uiState: StateFlow<ModelConfigUiState> = _uiState.asStateFlow()
 
+    private val _messages = Channel<String>(Channel.BUFFERED)
+    val messages: Flow<String> = _messages.receiveAsFlow()
+
     private var downloadService: ModelDownloadService? = null
     private var bound = false
-    private var selectModelJob: Job? = null
-    private val updateTasks = mutableMapOf<String, Job>()
+    private var progressJob: Job? = null
+    /** Per-model import status (the download service only tracks downloads). */
+    private val importing = MutableStateFlow<Map<String, ModelStatus>>(emptyMap())
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
             val service = (binder as LocalBinder).getService()
             downloadService = service
             bound = true
-            viewModelScope.launch {
+            progressJob?.cancel()
+            progressJob = viewModelScope.launch {
                 service.progress.collect { progress ->
-                    updateModelsWithProgress(progress)
                     _uiState.update { it.copy(downloadProgress = progress) }
+                    refreshStatuses()
+                    if (progress.isComplete && progress.modelId == _uiState.value.settings.currentModelId) {
+                        // The engine may have failed earlier for lack of a model; let it load fresh.
+                        liteRtLmManager.reinitialize()
+                    }
                 }
             }
         }
+
         override fun onServiceDisconnected(name: ComponentName) {
             bound = false
             downloadService = null
@@ -60,175 +73,117 @@ class ModelConfigViewModel @Inject constructor(
     }
 
     init {
-        loadModelsAndCheckStatus()
-        bindService()
+        refreshStatuses()
+        context.bindService(Intent(context, ModelDownloadService::class.java), serviceConnection, Context.BIND_AUTO_CREATE)
         viewModelScope.launch {
-            settingsDataStore.settings.collect { settings ->
-                _uiState.update { it.copy(settings = settings) }
-            }
+            settingsDataStore.settings.collect { settings -> _uiState.update { it.copy(settings = settings) } }
         }
+        viewModelScope.launch { importing.collect { refreshStatuses() } }
     }
 
-    private fun loadModelsAndCheckStatus() {
-        val jsonModels = loadModels(context)
-        val statuses = jsonModels.map { model ->
-            ModelStatus(
-                model = model,
-                downloadStatus = if (ModelDownloadService.isModelDownloaded(context, model.filename))
-                    ModelDownloadStatus.DOWNLOADED else ModelDownloadStatus.NOT_DOWNLOADED
-            )
+    private fun refreshStatuses() {
+        val progress = _uiState.value.downloadProgress
+        val imports = importing.value
+        val statuses = loadModels(context).map { model ->
+            imports[model.id]?.let { return@map it }
+            val downloaded = ModelDownloadService.isModelDownloaded(context, model.filename)
+            if (progress.modelId == model.id && !progress.isComplete) {
+                ModelStatus(
+                    model = model,
+                    downloadStatus = when {
+                        progress.isDownloading || progress.isVerifying -> ModelDownloadStatus.DOWNLOADING
+                        progress.error != null -> ModelDownloadStatus.ERROR
+                        downloaded -> ModelDownloadStatus.DOWNLOADED
+                        else -> ModelDownloadStatus.NOT_DOWNLOADED
+                    },
+                    downloadedBytes = progress.downloadedBytes,
+                    totalBytes = progress.totalBytes,
+                    downloadSpeedBps = progress.speedBps,
+                    estimatedSecondsRemaining = progress.estimatedSecondsRemaining,
+                    isVerifying = progress.isVerifying,
+                    errorMessage = progress.error
+                )
+            } else {
+                ModelStatus(model = model, downloadStatus = if (downloaded) ModelDownloadStatus.DOWNLOADED else ModelDownloadStatus.NOT_DOWNLOADED)
+            }
         }
         _uiState.update { it.copy(models = statuses) }
     }
 
-    private fun updateModelsWithProgress(progress: DownloadProgress) {
-        _uiState.update { state ->
-            val updatedModels = state.models.map { status ->
-                if (status.model.id == progress.modelId) {
-                    val downloadStatus = when {
-                        progress.isComplete -> ModelDownloadStatus.DOWNLOADED
-                        progress.isDownloading -> ModelDownloadStatus.DOWNLOADING
-                        progress.error != null -> ModelDownloadStatus.ERROR
-                        else -> status.downloadStatus
-                    }
-                    status.copy(
-                        downloadStatus = downloadStatus,
-                        downloadedBytes = progress.downloadedBytes,
-                        totalBytes = progress.totalBytes,
-                        downloadSpeedBps = progress.speedBps,
-                        estimatedSecondsRemaining = progress.estimatedSecondsRemaining,
-                        errorMessage = progress.error
-                    )
-                } else {
-                    val isDownloaded = ModelDownloadService.isModelDownloaded(context, status.model.filename)
-                    status.copy(downloadStatus = if (isDownloaded) ModelDownloadStatus.DOWNLOADED else ModelDownloadStatus.NOT_DOWNLOADED)
-                }
-            }
-            state.copy(models = updatedModels)
-        }
-    }
-
-    private fun bindService() {
-        val intent = Intent(context, ModelDownloadService::class.java)
-        context.bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
-    }
-
     fun startDownload(model: JsonModel) {
-        val intent = Intent(context, ModelDownloadService::class.java).apply {
-            action = "START_DOWNLOAD"
-            putExtra("model_id", model.id)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
+        val intent = Intent(context, ModelDownloadService::class.java)
+            .setAction(ModelDownloadService.ACTION_START)
+            .putExtra(ModelDownloadService.EXTRA_MODEL_ID, model.id)
+        try {
+            ContextCompat.startForegroundService(context, intent)
+        } catch (e: Exception) {
+            Log.e("ModelConfig", "Couldn't start download", e)
+            _messages.trySend("Couldn't start the download: ${e.localizedMessage}")
         }
     }
 
     fun cancelDownload() { downloadService?.cancelDownload() }
 
     fun deleteModel(model: JsonModel) {
-        downloadService?.deleteModel(model) ?: run {
-            ModelDownloadService.getModelFile(context, model.filename).delete()
-            loadModelsAndCheckStatus()
+        viewModelScope.launch {
+            // Never leave a loaded engine pointing at a deleted file.
+            if (liteRtLmManager.loadedModelId() == model.id || _uiState.value.settings.currentModelId == model.id) {
+                liteRtLmManager.shutdown()
+            }
+            withContext(Dispatchers.IO) {
+                downloadService?.deleteModel(model) ?: ModelDownloadService.deleteModelFiles(context, model.filename)
+            }
+            refreshStatuses()
+            _messages.send("${model.name} deleted")
         }
     }
 
     fun selectModel(modelId: String) {
-        selectModelJob?.cancel()
-        selectModelJob = viewModelScope.launch {
-            val currentSettings = _uiState.value.settings
-            val newSettings = currentSettings.copy(currentModelId = modelId)
-            settingsDataStore.updateSettings(newSettings)
-
-            val model = loadModels(context).find { it.id == modelId } ?: return@launch
-            if (!ModelDownloadService.isModelDownloaded(context, model.filename)) return@launch
-
-            // FIX: shutdown() and initialize() must not be interrupted mid-way —
-            // a cancellation between them leaves the engine in a half-closed state.
-            // NonCancellable ensures the hand-off completes atomically.
-            withContext(NonCancellable) {
-                try {
-                    liteRtLmManager.shutdown()
-                    delay(300) // Let native resources settle before re-init.
-                    liteRtLmManager.initialize(newSettings)
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
+        if (_uiState.value.settings.currentModelId == modelId) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(switchingModel = true) }
+            try {
+                settingsDataStore.updateSettings { it.copy(currentModelId = modelId) }
+                // The new model is loaded on first use.
+                withContext(NonCancellable) { liteRtLmManager.shutdown() }
+            } catch (e: Exception) {
+                _messages.send("Couldn't switch models: ${e.localizedMessage}")
+            } finally {
+                _uiState.update { it.copy(switchingModel = false) }
             }
         }
     }
 
     fun importModel(model: JsonModel, uri: Uri) {
         viewModelScope.launch {
-            _uiState.update { state ->
-                state.copy(models = state.models.map { status ->
-                    if (status.model.id == model.id) {
-                        status.copy(downloadStatus = ModelDownloadStatus.DOWNLOADING, downloadedBytes = 0, totalBytes = 1)
-                    } else status
-                })
-            }
-            withContext(Dispatchers.IO) {
-                try {
-                    val destFile = ModelDownloadService.getModelFile(context, model.filename)
-                    val tempFile = ModelDownloadService.getTempFile(context, model.filename)
-                    if (destFile.exists()) destFile.delete()
-                    if (tempFile.exists()) tempFile.delete()
-
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        tempFile.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
+            importing.update { it + (model.id to ModelStatus(model, ModelDownloadStatus.DOWNLOADING, isVerifying = true)) }
+            try {
+                withContext(Dispatchers.IO) {
+                    val dest = java.io.File(ModelDownloadService.getModelDir(context), model.filename)
+                    val temp = ModelDownloadService.getTempFile(context, model.filename)
+                    temp.delete()
+                    (context.contentResolver.openInputStream(uri) ?: throw java.io.IOException("Can't read the selected file")).use { input ->
+                        temp.outputStream().use { input.copyTo(it, 1 shl 20) }
                     }
-                    if (tempFile.exists() && tempFile.length() > 1_000_000L) {
-                        if (!tempFile.renameTo(destFile)) {
-                            throw java.io.IOException("Failed to finalize imported model file")
-                        }
-                    } else {
-                        throw java.io.IOException("Imported file is too small or invalid")
+                    val magicOk = temp.inputStream().use { s ->
+                        val head = ByteArray(8); s.read(head) == 8
                     }
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                    _uiState.update { state ->
-                        state.copy(models = state.models.map { status ->
-                            if (status.model.id == model.id) {
-                                status.copy(downloadStatus = ModelDownloadStatus.ERROR, errorMessage = e.message ?: "Import failed")
-                            } else status
-                        })
+                    if (!magicOk || temp.length() < 1_000_000L) {
+                        temp.delete()
+                        throw java.io.IOException("That file doesn't look like a model")
                     }
+                    if (dest.exists()) dest.delete()
+                    if (!temp.renameTo(dest)) throw java.io.IOException("Couldn't save the model file")
+                    ModelDownloadService.markImported(context, model.filename)
                 }
+                if (liteRtLmManager.loadedModelId() == model.id) liteRtLmManager.shutdown()
+                _messages.send("${model.name} imported")
+            } catch (e: Exception) {
+                _messages.send("Import failed: ${e.localizedMessage}")
+            } finally {
+                importing.update { it - model.id }
             }
-            loadModelsAndCheckStatus()
         }
-    }
-
-    fun setBackend(backend: Backend) {
-        viewModelScope.launch {
-            settingsDataStore.updateSettings(_uiState.value.settings.copy(aiBackend = backend))
-        }
-    }
-
-    private fun debounceUpdate(key: String, update: suspend () -> Unit) {
-        updateTasks[key]?.cancel()
-        updateTasks[key] = viewModelScope.launch {
-            delay(500)
-            update()
-        }
-    }
-
-    fun setTemperature(value: Float) {
-        _uiState.update { it.copy(settings = it.settings.copy(temperature = value)) }
-        debounceUpdate("temperature") { settingsDataStore.updateSettings(_uiState.value.settings) }
-    }
-
-    fun setTopP(value: Float) {
-        _uiState.update { it.copy(settings = it.settings.copy(topP = value)) }
-        debounceUpdate("top_p") { settingsDataStore.updateSettings(_uiState.value.settings) }
-    }
-
-    fun setTopK(value: Int) {
-        _uiState.update { it.copy(settings = it.settings.copy(topK = value)) }
-        debounceUpdate("top_k") { settingsDataStore.updateSettings(_uiState.value.settings) }
     }
 
     override fun onCleared() {

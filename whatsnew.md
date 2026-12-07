@@ -4,6 +4,35 @@ All notable changes to PhotoLens are documented here. Versions follow [Semantic 
 
 ---
 
+## [1.3.0] — Unreleased
+
+> **Theme:** A general-purpose AI gallery. Reliability, storage and security fixes from a full audit.
+
+### Changed
+- PhotoLens is now a regular AI-assisted gallery. The text-to-speech reader, reading modes, Thinking Mode and screen-reader-specific announcements and settings were removed.
+- Chat supports up to 5 photos at once and recovers if the AI session is lost.
+- Models are stored in private app storage and verified (size and SHA-256) after download. You can also import a model file.
+- The AI engine loads on first use and is released when the app is in the background.
+
+### Security and privacy
+- Vault files are now encrypted (AES-256-GCM, Android Keystore). Existing vault photos are encrypted on first launch.
+- The vault locks on every start and after 1 minute in the background; vault photos no longer appear in search, favourites or smart collections.
+- Vault passwords use PBKDF2 with 600,000 iterations; changing the password requires the current one.
+- No more all-files access: deletes, moves and renames go through Android's confirmation dialog. Android 14 "selected photos" access is supported.
+- Images shared into the app are copied to private cache; only `content://` images are accepted.
+- Onboarding no longer loads images from the internet.
+
+### Fixed
+- Crash when changing the theme in Settings.
+- Restoring from the vault puts photos back in their original folder.
+- Renaming an album keeps it in its parent folder.
+- Descriptions stuck in "generating" after the app was killed.
+- Failed auto-descriptions no longer retry endlessly.
+- Download resume when the server ignores the Range header.
+- Many smaller fixes; see AUDIT.md.
+
+---
+
 ## [1.2.0] — 2026-05-10
 
 > **Theme:** Multi-photo chat, rich sound design, secure vault, full accessibility polish, and a settings overhaul.

@@ -1,20 +1,13 @@
 package com.photolens.util
 
 import android.app.ActivityManager
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
-import androidx.core.content.FileProvider
-import androidx.exifinterface.media.ExifInterface
-import com.photolens.data.model.AppSettings
-import com.photolens.data.model.DescriptionState
 import com.photolens.data.model.JsonModel
 import com.photolens.data.model.Photo
 import org.json.JSONArray
-import java.io.File
-import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -23,9 +16,14 @@ fun formatPhotoDate(timestamp: Long): String {
     return sdf.format(Date(timestamp))
 }
 
+/** SimpleDateFormat is costly to create and not thread-safe: keep one per thread (and locale). */
+private val shortDateFormat = object : ThreadLocal<Pair<Locale, SimpleDateFormat>>() {}
+
 fun formatDateShort(timestamp: Long): String {
-    val sdf = SimpleDateFormat("MMM d, yyyy", Locale.getDefault())
-    return sdf.format(Date(timestamp))
+    val locale = Locale.getDefault()
+    val cached = shortDateFormat.get()?.takeIf { it.first == locale }
+        ?: (locale to SimpleDateFormat("MMM d, yyyy", locale)).also { shortDateFormat.set(it) }
+    return cached.second.format(Date(timestamp))
 }
 
 fun formatSpeed(bps: Long): String = when {
@@ -48,254 +46,91 @@ fun formatEta(seconds: Long): String = when {
     else -> "${seconds / 3600}h ${(seconds % 3600) / 60}m remaining"
 }
 
-fun stripMarkdown(text: String?): String {
-    if (text.isNullOrBlank()) return ""
-    var result = text
-    
-    // Remove code blocks
-    result = result.replace(Regex("""```[a-zA-Z]*\n?([\s\S]*?)```"""), "$1")
-    
-    // Remove accordions: {(Title)(Content)} -> Title: Content
-    result = result.replace(Regex("""\{\((.*?)\)\((.*?)\)\}""", RegexOption.DOT_MATCHES_ALL), "$1: $2")
-    
-    // Remove images: ![alt](url) -> alt
-    result = result.replace(Regex("""!\[(.*?)]\((.*?)\)"""), "$1")
-    
-    // Remove links: [text](url) -> text
-    result = result.replace(Regex("""\[(.*?)]\((.*?)\)"""), "$1")
-    
-    // Remove headers: # text -> text
-    result = result.replace(Regex("""(?m)^#{1,6}\s+(.*)"""), "$1")
-    
-    // Remove list markers at the start of lines: - item or * item or 1. item
-    result = result.replace(Regex("""(?m)^[\s]*[-*+]\s+(.*)"""), "$1")
-    result = result.replace(Regex("""(?m)^[\s]*\d+\.\s+(.*)"""), "$1")
-    
-    // Remove bold/italic: **text** or __text__ -> text, *text* or _text_ -> text
-    result = result.replace(Regex("""\*\*(.*?)\*\*"""), "$1")
-    result = result.replace(Regex("""__(.*?)__"""), "$1")
-    result = result.replace(Regex("""\*(.*?)\*"""), "$1")
-    result = result.replace(Regex("""_(.*?)_"""), "$1")
-    
-    // Remove strikethrough: ~~text~~ -> text
-    result = result.replace(Regex("""~~(.*?)~~"""), "$1")
-    
-    // Remove inline code: `text` -> text
-    result = result.replace(Regex("""`(.*?)`"""), "$1")
-    
-    // Remove horizontal rules
-    result = result.replace(Regex("""(?m)^[\s]*[-*_]{3,}[\s]*$"""), "")
-    
-    return result.trim()
+/** Short label for a photo thumbnail. */
+fun photoLabel(photo: Photo): String =
+    (if (photo.isVideo) "Video" else "Photo") + ", " + formatDateShort(photo.dateTaken)
+
+/**
+ * Makes an untrusted name (from MediaStore or another app's content URI) safe to use as a
+ * single file-name component: no path separators, no leading dots, bounded length.
+ */
+fun sanitizeFileName(raw: String?, fallback: String = "image"): String {
+    val cleaned = (raw ?: "")
+        .substringAfterLast('/')
+        .substringAfterLast('\\')
+        .replace(Regex("[^A-Za-z0-9._ -]"), "_")
+        .trimStart('.', ' ')
+        .take(100)
+        .trim()
+    return cleaned.ifEmpty { fallback }
 }
 
-fun buildPhotoContentDescription(photo: Photo): String {
-    val datetime = formatPhotoDate(photo.dateTaken)
-    val collectionOrDevice = if (photo.bucketName.isNotBlank()) photo.bucketName else android.os.Build.MODEL
-    val location = buildLocationString(photo.latitude, photo.longitude)
-    val locationPart = if (location.isNotEmpty()) " at $location" else ""
-    
-    return when (photo.descriptionState) {
-        DescriptionState.NOT_GENERATED -> 
-            "Photo taken at $datetime in $collectionOrDevice$locationPart. description not generated"
-        DescriptionState.GENERATING -> {
-            val partial = stripMarkdown(photo.description ?: "")
-            if (partial.isNotBlank()) "Photo taken at $datetime in $collectionOrDevice$locationPart. description generating: $partial"
-            else "Photo taken at $datetime in $collectionOrDevice$locationPart. description generating"
-        }
-        DescriptionState.ERROR -> 
-            "Photo taken at $datetime in $collectionOrDevice$locationPart. error"
-        DescriptionState.GENERATED -> {
-            val desc = stripMarkdown(photo.description ?: "")
-            "photo. $desc $datetime in $collectionOrDevice$locationPart"
-        }
-    }
-}
-
-fun buildLocationString(lat: Double?, lon: Double?): String {
-    return if (lat != null && lon != null) "location available" else ""
-}
-
-fun localizeUri(context: Context, uri: Uri): Uri {
-    if (uri.scheme == "file") return uri
-    
-    try {
-        val tempFile = File(context.cacheDir, "local_${System.currentTimeMillis()}_${uri.lastPathSegment ?: "image"}.jpg")
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            tempFile.outputStream().use { output ->
-                input.copyTo(output)
-            }
-        }
-        return Uri.fromFile(tempFile)
-    } catch (e: Exception) {
-        e.printStackTrace()
-        return uri
-    }
-}
-
-fun sharePhoto(context: Context, uri: Uri, settings: AppSettings? = null) {
-    val needsProcessing = settings != null && (
-            settings.removeLocationOnShare || 
-            settings.removeMetadataOnShare || 
-            (settings.convertHeifToJpeg && isHeif(context, uri))
-    )
-
-    val finalUri = if (needsProcessing) {
-        prepareSecurePhoto(context, uri, settings!!)
-    } else {
-        uri
-    }
-
-    val intent = Intent(Intent.ACTION_SEND).apply {
-        type = if (needsProcessing || isHeif(context, uri)) "image/jpeg" else "image/*"
-        putExtra(Intent.EXTRA_STREAM, finalUri)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    context.startActivity(Intent.createChooser(intent, "Share photo"))
-}
-
-fun sharePhotos(context: Context, uris: List<Uri>, settings: AppSettings? = null) {
-    if (uris.isEmpty()) return
-    if (uris.size == 1) {
-        sharePhoto(context, uris[0], settings)
-        return
-    }
-
-    val anyHeif = uris.any { isHeif(context, it) }
-    val needsProcessing = settings != null && (
-            settings.removeLocationOnShare || 
-            settings.removeMetadataOnShare || 
-            (settings.convertHeifToJpeg && anyHeif)
-    )
-
-    val finalUris = if (needsProcessing) {
-        uris.map { 
-            if (settings!!.removeLocationOnShare || settings.removeMetadataOnShare || (settings.convertHeifToJpeg && isHeif(context, it))) {
-                prepareSecurePhoto(context, it, settings)
-            } else {
-                it
-            }
-        }
-    } else {
-        uris
-    }
-
-    val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-        type = "image/*"
-        putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(finalUris))
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    context.startActivity(Intent.createChooser(intent, "Share ${uris.size} photos"))
-}
-
-private fun isHeif(context: Context, uri: Uri): Boolean {
-    val type = context.contentResolver.getType(uri) ?: ""
-    return type.contains("heif", ignoreCase = true) || type.contains("heic", ignoreCase = true)
-}
-
-private fun prepareSecurePhoto(context: Context, uri: Uri, settings: AppSettings): Uri {
-    try {
-        val tempFile = File(context.cacheDir, "shared_${System.currentTimeMillis()}_${uri.lastPathSegment}.jpg")
-        val options = BitmapFactory.Options().apply {
-            inJustDecodeBounds = true
-        }
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            BitmapFactory.decodeStream(input, null, options)
-        }
-
-        val maxDimension = 1024
-        var inSampleSize = 1
-        if (options.outHeight > maxDimension || options.outWidth > maxDimension) {
-            val halfHeight = options.outHeight / 2
-            val halfWidth = options.outWidth / 2
-            while (halfHeight / inSampleSize >= maxDimension && halfWidth / inSampleSize >= maxDimension) {
-                inSampleSize *= 2
-            }
-        }
-
-        val decodeOptions = BitmapFactory.Options().apply {
-            this.inSampleSize = inSampleSize
-        }
-        val bitmap = context.contentResolver.openInputStream(uri)?.use { input ->
-            BitmapFactory.decodeStream(input, null, decodeOptions)
-        }
-
-        if (bitmap != null) {
-            FileOutputStream(tempFile).use { output ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 95, output)
-            }
-        } else {
-            return uri
-        }
-
-        val exif = try { ExifInterface(tempFile.absolutePath) } catch (e: Exception) { null }
-        
-        if (exif != null) {
-            if (settings.removeLocationOnShare) {
-                exif.setLatLong(0.0, 0.0)
-                exif.setAttribute(ExifInterface.TAG_GPS_LATITUDE, null)
-                exif.setAttribute(ExifInterface.TAG_GPS_LONGITUDE, null)
-                exif.setAttribute(ExifInterface.TAG_GPS_LATITUDE_REF, null)
-                exif.setAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF, null)
-            }
-            
-            if (settings.removeMetadataOnShare) {
-                exif.setAttribute(ExifInterface.TAG_MAKE, null)
-                exif.setAttribute(ExifInterface.TAG_MODEL, null)
-                exif.setAttribute(ExifInterface.TAG_SOFTWARE, null)
-                exif.setAttribute(ExifInterface.TAG_ARTIST, null)
-                exif.setAttribute(ExifInterface.TAG_COPYRIGHT, null)
-                exif.setAttribute(ExifInterface.TAG_EXPOSURE_TIME, null)
-                exif.setAttribute(ExifInterface.TAG_F_NUMBER, null)
-                exif.setAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS, null)
-                exif.setAttribute(ExifInterface.TAG_DATETIME, null)
-                exif.setAttribute(ExifInterface.TAG_DATETIME_DIGITIZED, null)
-                exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, null)
-            }
-            
-            exif.saveAttributes()
-        }
-        return FileProvider.getUriForFile(context, "${context.packageName}.provider", tempFile)
-    } catch (e: Exception) {
-        e.printStackTrace()
-        return uri
-    }
-}
+/** Makes a user-typed album name safe to use as a single folder name. */
+fun sanitizeAlbumName(raw: String): String =
+    raw.replace(Regex("[/\\\\:*?\"<>|]"), "_").trim().trimStart('.').take(64).ifBlank { "Album" }
 
 fun shareText(context: Context, text: String) {
     val intent = Intent(Intent.ACTION_SEND).apply {
         type = "text/plain"
         putExtra(Intent.EXTRA_TEXT, text)
     }
-    context.startActivity(Intent.createChooser(intent, "Share description"))
+    context.startActivity(Intent.createChooser(intent, "Share"))
 }
 
+/** Starts the system share sheet for already-prepared, shareable `content://` URIs. */
+fun launchShare(context: Context, uris: List<Uri>) {
+    if (uris.isEmpty()) return
+    val intent = if (uris.size == 1) {
+        Intent(Intent.ACTION_SEND).apply {
+            type = context.contentResolver.getType(uris[0]) ?: "image/*"
+            putExtra(Intent.EXTRA_STREAM, uris[0])
+        }
+    } else {
+        Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "image/*"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+        }
+    }
+    intent.clipData = ClipData.newRawUri(null, uris[0]).apply { uris.drop(1).forEach { addItem(ClipData.Item(it)) } }
+    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    val chooser = Intent.createChooser(intent, if (uris.size == 1) "Share photo" else "Share ${uris.size} photos")
+    if (context !is android.app.Activity) chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    context.startActivity(chooser)
+}
+
+@Volatile private var cachedModels: List<JsonModel>? = null
+
+/** The bundled model catalogue (parsed once per process). */
 fun loadModels(context: Context): List<JsonModel> {
+    cachedModels?.let { return it }
     val jsonString = context.assets.open("models.json").bufferedReader().use { it.readText() }
     val jsonArray = JSONArray(jsonString)
-    val models = mutableListOf<JsonModel>()
-    for (i in 0 until jsonArray.length()) {
+    val models = (0 until jsonArray.length()).map { i ->
         val obj = jsonArray.getJSONObject(i)
-        models.add(
-            JsonModel(
-                id = obj.getString("id"),
-                name = obj.getString("name"),
-                version = obj.getString("version"),
-                size = obj.getString("size"),
-                downloadUrl = obj.getString("downloadUrl"),
-                baseUrl = obj.getString("baseUrl"),
-                description = obj.getString("description"),
-                visionSupport = obj.getBoolean("visionSupport"),
-                toolCall = obj.getBoolean("toolCall"),
-                memoryMinRequired = obj.getInt("memoryMinRequired"),
-                memoryRecommended = obj.getInt("memoryRecommended"),
-                preferredBackend = obj.getString("preferredBackend"),
-                filename = obj.getString("filename"),
-                adapter = obj.optString("adapter", "gemma")
-            )
+        JsonModel(
+            id = obj.getString("id"),
+            name = obj.getString("name"),
+            version = obj.getString("version"),
+            size = obj.getString("size"),
+            downloadUrl = obj.getString("downloadUrl"),
+            baseUrl = obj.getString("baseUrl"),
+            description = obj.getString("description"),
+            visionSupport = obj.getBoolean("visionSupport"),
+            toolCall = obj.getBoolean("toolCall"),
+            memoryMinRequired = obj.getInt("memoryMinRequired"),
+            memoryRecommended = obj.getInt("memoryRecommended"),
+            preferredBackend = obj.getString("preferredBackend"),
+            filename = obj.getString("filename"),
+            adapter = obj.optString("adapter", "gemma")
         )
     }
+    cachedModels = models
     return models
+}
+
+fun currentModel(context: Context, modelId: String): JsonModel {
+    val models = loadModels(context)
+    return models.find { it.id == modelId } ?: models.first()
 }
 
 fun getSystemRam(context: Context): Int {

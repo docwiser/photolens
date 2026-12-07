@@ -3,6 +3,7 @@ package com.photolens.ui.screens.photo
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.widget.Toast
 import androidx.compose.animation.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -11,6 +12,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material.icons.filled.QuestionAnswer
@@ -33,18 +35,20 @@ import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.transformable
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.zIndex
 import kotlinx.coroutines.launch
 import com.photolens.data.model.*
 import com.photolens.ui.components.MarkdownBody
 import com.photolens.ui.components.parseMarkdown
-import com.photolens.ui.components.ReasoningBlock
+import com.photolens.ui.screens.vault.VaultLockedContent
+import com.photolens.ui.screens.vault.VaultUnlockPrompt
 import com.photolens.util.*
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PhotoScreen(
     onBack: () -> Unit,
-    onAsk: (String) -> Unit,
+    onAsk: (List<Long>) -> Unit,
     onPhotoClick: (Long) -> Unit,
     viewModel: PhotoViewModel = hiltViewModel()
 ) {
@@ -54,18 +58,25 @@ fun PhotoScreen(
     var showMoreMenu by remember { mutableStateOf(false) }
     var showDetailsSheet by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    var showAlbumPicker by remember { mutableStateOf(false) }
+    var albumPickCopy by remember { mutableStateOf<Boolean?>(null) }
+    var showUnlock by remember { mutableStateOf(false) }
 
-    val photo = uiState.photo
+    val photo = uiState.photo?.takeIf { !uiState.locked }
+
+    LaunchedEffect(Unit) {
+        viewModel.events.collect { event ->
+            when (event) {
+                is PhotoEvent.Message -> Toast.makeText(context, event.text, Toast.LENGTH_SHORT).show()
+                is PhotoEvent.Share -> launchShare(context, event.uris)
+                PhotoEvent.Closed -> onBack()
+            }
+        }
+    }
 
     DisposableEffect(settings.keepScreenAwake) {
         val window = (context as? android.app.Activity)?.window
-        if (settings.keepScreenAwake) {
-            window?.addFlags(0x00000080)
-        }
-        onDispose {
-            window?.clearFlags(0x00000080)
-        }
+        if (settings.keepScreenAwake) window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
     }
 
     Scaffold(
@@ -75,7 +86,7 @@ fun PhotoScreen(
                     photo = it,
                     isFavorite = it.isFavorite,
                     onBack = onBack,
-                    onShare = { sharePhoto(context, it.uri, settings) },
+                    onShare = viewModel::share,
                     onFavorite = viewModel::toggleFavorite,
                     onRotate = viewModel::rotate,
                     onMore = { showMoreMenu = true }
@@ -85,34 +96,42 @@ fun PhotoScreen(
         floatingActionButton = {
             if (photo != null) {
                 FloatingActionButton(
-                    onClick = { onAsk(photo.uri.toString()) },
+                    onClick = { onAsk(listOf(photo.id)) },
                     containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.semantics { contentDescription = "Ask about this photo" }
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
                 ) {
-                    Icon(Icons.Default.SmartToy, contentDescription = null)
+                    Icon(Icons.Default.SmartToy, contentDescription = "Ask AI about this photo")
                 }
             }
         },
         containerColor = Color.Black
     ) { padding ->
-        if (uiState.isLoading || photo == null) {
-            Box(
-                Modifier.fillMaxSize().padding(padding),
-                contentAlignment = Alignment.Center
-            ) {
-                CircularProgressIndicator(
-                    color = Color.White,
-                    modifier = Modifier.semantics { contentDescription = "Loading photo" }
-                )
+        if (uiState.locked) {
+            Surface(Modifier.fillMaxSize().padding(padding)) {
+                Column {
+                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
+                    VaultLockedContent(onUnlock = { showUnlock = true })
+                }
+            }
+            if (showUnlock) VaultUnlockPrompt(onUnlocked = { showUnlock = false }, onDismiss = { showUnlock = false })
+        } else if (uiState.notFound) {
+            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("This photo is no longer available", color = Color.White)
+                    Spacer(Modifier.height(12.dp))
+                    Button(onClick = onBack) { Text("Go back") }
+                }
+            }
+        } else if (uiState.isLoading || photo == null) {
+            Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = Color.White)
             }
         } else {
             Column(Modifier.fillMaxSize().padding(padding)) {
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .weight(1f)
-                        .semantics { contentDescription = buildPhotoContentDescription(photo) },
+                        .weight(1f),
                     contentAlignment = Alignment.Center
                 ) {
                     var scale by remember { mutableFloatStateOf(1f) }
@@ -130,9 +149,12 @@ fun PhotoScreen(
                         }
                     }
 
+                    if (photo.isVideo) {
+                        Icon(Icons.Default.PlayCircle, contentDescription = null, tint = Color.White.copy(alpha = 0.8f), modifier = Modifier.size(64.dp).zIndex(1f))
+                    }
                     AsyncImage(
                         model = photo.uri,
-                        contentDescription = null,
+                        contentDescription = photoLabel(photo),
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxSize()
@@ -141,8 +163,6 @@ fun PhotoScreen(
                                 scaleY = scale,
                                 translationX = offset.x,
                                 translationY = offset.y,
-                                // FIX: uiState.rotation is now correctly seeded from photo.rotation
-                                // in PhotoViewModel.loadPhoto(), so this displays the persisted value.
                                 rotationZ = uiState.rotation
                             )
                             .transformable(state = state)
@@ -158,8 +178,6 @@ fun PhotoScreen(
                         DescriptionPanel(
                             photo = photo,
                             context = context,
-                            settings = settings,
-                            viewModel = viewModel,
                             isCategorizing = uiState.isCategorizing,
                             onGenerate = viewModel::generateDescription,
                             onRegenerate = viewModel::regenerateDescription,
@@ -186,47 +204,55 @@ fun PhotoScreen(
             if (showMoreMenu) {
                 PhotoMoreMenu(
                     photo = photo,
-                    context = context,
-                    settings = settings,
+                    vaultEnabled = settings.enableSecureCollections,
                     onDismiss = { showMoreMenu = false },
                     onDetails = { showMoreMenu = false; showDetailsSheet = true },
-                    onAsk = { showMoreMenu = false; onAsk(photo.uri.toString()) },
+                    onAsk = { showMoreMenu = false; onAsk(listOf(photo.id)) },
+                    onShare = { showMoreMenu = false; viewModel.share() },
                     onRecogniseText = { showMoreMenu = false; viewModel.recognizeText() },
-                    onAddToAlbum = { showMoreMenu = false; showAlbumPicker = true },
+                    onMoveToAlbum = { showMoreMenu = false; albumPickCopy = false },
+                    onCopyToAlbum = { showMoreMenu = false; albumPickCopy = true },
+                    onVault = {
+                        showMoreMenu = false
+                        if (photo.isSecure) viewModel.restoreFromVault() else viewModel.moveToVault()
+                    },
                     onDelete = { showMoreMenu = false; showDeleteConfirm = true }
                 )
             }
 
             var albums by remember { mutableStateOf<List<Album>>(emptyList()) }
-            LaunchedEffect(showAlbumPicker) {
-                if (showAlbumPicker) albums = viewModel.getAlbums()
+            LaunchedEffect(albumPickCopy) {
+                if (albumPickCopy != null) albums = viewModel.getAlbums().filter { it.name != photo.bucketName }
             }
 
-            if (showAlbumPicker) {
-                // FIX: onAlbumSelected now correctly typed as (String) -> Unit,
-                // matching viewModel.addToAlbum(albumName: String).
+            albumPickCopy?.let { copy ->
                 AlbumPickerSheet(
+                    title = if (copy) "Copy to album" else "Move to album",
                     albums = albums,
-                    onDismiss = { showAlbumPicker = false },
+                    onDismiss = { albumPickCopy = null },
                     onAlbumSelected = { albumName ->
-                        viewModel.addToAlbum(albumName)
-                        showAlbumPicker = false
+                        viewModel.addToAlbum(albumName, copy)
+                        albumPickCopy = null
                     }
                 )
+            }
+
+            if (uiState.busy) {
+                Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.4f)), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
             }
 
             if (showDeleteConfirm) {
                 AlertDialog(
                     onDismissRequest = { showDeleteConfirm = false },
-                    title = { Text("Delete Photo?") },
-                    text = { Text("Are you sure you want to delete this photo from your device?") },
+                    title = { Text("Delete photo?") },
+                    text = { Text("This photo will be deleted from your device.") },
                     confirmButton = {
                         TextButton(
                             onClick = {
-                                viewModel.deletePhoto {
-                                    showDeleteConfirm = false
-                                    onBack()
-                                }
+                                showDeleteConfirm = false
+                                viewModel.deletePhoto()
                             }
                         ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
                     },
@@ -266,8 +292,8 @@ private fun PhotoTopBar(
     val dateStr = formatPhotoDate(photo.dateTaken)
     TopAppBar(
         navigationIcon = {
-            IconButton(onClick = onBack, modifier = Modifier.semantics { contentDescription = "Back" }) {
-                Icon(Icons.Default.ArrowBack, contentDescription = null, tint = Color.White)
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
             }
         },
         title = {
@@ -279,26 +305,21 @@ private fun PhotoTopBar(
             }
         },
         actions = {
-            IconButton(onClick = onShare, modifier = Modifier.semantics { contentDescription = "Send" }) {
-                Icon(Icons.Default.Share, contentDescription = null, tint = Color.White)
+            IconButton(onClick = onShare) {
+                Icon(Icons.Default.Share, contentDescription = "Share", tint = Color.White)
             }
-            IconButton(
-                onClick = onFavorite,
-                modifier = Modifier.semantics {
-                    contentDescription = if (isFavorite) "Remove from favorites" else "Add to favorites"
-                }
-            ) {
+            IconButton(onClick = onFavorite) {
                 Icon(
                     if (isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
-                    contentDescription = null,
+                    contentDescription = if (isFavorite) "Remove from favorites" else "Add to favorites",
                     tint = if (isFavorite) Color.Red else Color.White
                 )
             }
-            IconButton(onClick = onRotate, modifier = Modifier.semantics { contentDescription = "Rotate" }) {
-                Icon(Icons.Default.RotateRight, contentDescription = null, tint = Color.White)
+            IconButton(onClick = onRotate) {
+                Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = "Rotate", tint = Color.White)
             }
-            IconButton(onClick = onMore, modifier = Modifier.semantics { contentDescription = "More options" }) {
-                Icon(Icons.Default.MoreVert, contentDescription = null, tint = Color.White)
+            IconButton(onClick = onMore) {
+                Icon(Icons.Default.MoreVert, contentDescription = "More options", tint = Color.White)
             }
         },
         colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Black.copy(alpha = 0.7f))
@@ -309,8 +330,6 @@ private fun PhotoTopBar(
 private fun DescriptionPanel(
     photo: Photo,
     context: Context,
-    settings: AppSettings,
-    viewModel: PhotoViewModel,
     isCategorizing: Boolean,
     onGenerate: () -> Unit,
     onRegenerate: () -> Unit,
@@ -355,18 +374,10 @@ private fun DescriptionPanel(
                         MarkdownBody(elements = elements, modifier = Modifier.weight(1f))
                     }
 
-                    com.photolens.ui.components.ReaderComponent(
-                        text = description,
-                        settings = settings,
-                        ttsManager = viewModel.ttsManager,
-                        onOpenSettings = {},
-                        enableAutoplay = settings.autoplayOnLoad,
-                        modifier = Modifier.padding(top = 8.dp, start = 28.dp)
-                    )
-
                     if (photo.categories.isNotEmpty()) {
                         Spacer(Modifier.height(8.dp))
-                        Row(modifier = Modifier.padding(start = 28.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        @OptIn(ExperimentalLayoutApi::class)
+                        FlowRow(modifier = Modifier.padding(start = 28.dp), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             photo.categories.forEach { category ->
                                 Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = MaterialTheme.shapes.extraSmall) {
                                     Text(text = category, style = MaterialTheme.typography.labelSmall, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp), color = MaterialTheme.colorScheme.onSecondaryContainer)
@@ -375,17 +386,13 @@ private fun DescriptionPanel(
                         }
                     }
 
-                    if (!photo.thoughts.isNullOrEmpty()) {
-                        Spacer(Modifier.height(8.dp))
-                        ReasoningBlock(thoughts = photo.thoughts, modifier = Modifier.padding(start = 28.dp))
-                    }
-
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                         OutlinedButton(
                             onClick = {
                                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                 clipboard.setPrimaryClip(ClipData.newPlainText("Description", description))
+                                Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
                             },
                             modifier = Modifier.weight(1f),
                             contentPadding = PaddingValues(horizontal = 4.dp)
@@ -410,7 +417,7 @@ private fun DescriptionPanel(
                         ) {
                             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Retry", maxLines = 1)
+                            Text("Redo", maxLines = 1)
                         }
                         OutlinedButton(
                             onClick = onCategorize,
@@ -423,7 +430,7 @@ private fun DescriptionPanel(
                             } else {
                                 Icon(Icons.Default.Category, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Categorise", maxLines = 1)
+                                Text("Categorize", maxLines = 1)
                             }
                         }
                     }
@@ -458,7 +465,7 @@ private fun SimilarPhotosSection(photos: List<Photo>, onPhotoClick: (Long) -> Un
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
             Icon(Icons.Default.Collections, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
-            Text("Similar Photos", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Text("Similar photos", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
         }
         androidx.compose.foundation.lazy.LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp),
@@ -479,7 +486,7 @@ private fun OcrPanel(text: String, context: Context) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
             Icon(Icons.Default.TextFields, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
             Spacer(Modifier.width(8.dp))
-            Text("Text in Photo", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Text("Text in photo", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
         }
         Spacer(Modifier.height(8.dp))
         Box(modifier = Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.shapes.small).padding(12.dp)) {
@@ -491,14 +498,15 @@ private fun OcrPanel(text: String, context: Context) {
             OutlinedButton(
                 onClick = {
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    clipboard.setPrimaryClip(ClipData.newPlainText("OCR Text", text))
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Text in photo", text))
+                    Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
                 },
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(horizontal = 4.dp)
             ) {
                 Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Copy Text", maxLines = 1)
+                Text("Copy text", maxLines = 1)
             }
             OutlinedButton(
                 onClick = { shareText(context, text) },
@@ -507,7 +515,7 @@ private fun OcrPanel(text: String, context: Context) {
             ) {
                 Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Share Text", maxLines = 1)
+                Text("Share text", maxLines = 1)
             }
         }
     }
@@ -518,7 +526,7 @@ private fun SimilarPhotoItem(photo: Photo, onClick: () -> Unit) {
     Card(onClick = onClick, modifier = Modifier.size(100.dp).clip(MaterialTheme.shapes.small)) {
         AsyncImage(
             model = photo.uri,
-            contentDescription = "Similar photo. ${buildPhotoContentDescription(photo)}",
+            contentDescription = photoLabel(photo),
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize()
         )
@@ -529,21 +537,28 @@ private fun SimilarPhotoItem(photo: Photo, onClick: () -> Unit) {
 @Composable
 private fun PhotoMoreMenu(
     photo: Photo,
-    context: Context,
-    settings: AppSettings,
+    vaultEnabled: Boolean,
     onDismiss: () -> Unit,
     onDetails: () -> Unit,
     onAsk: () -> Unit,
+    onShare: () -> Unit,
     onRecogniseText: () -> Unit,
-    onAddToAlbum: () -> Unit,
+    onMoveToAlbum: () -> Unit,
+    onCopyToAlbum: () -> Unit,
+    onVault: () -> Unit,
     onDelete: () -> Unit
 ) {
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
         Column(Modifier.padding(bottom = 32.dp)) {
-            MoreItem(Icons.Default.QuestionAnswer, "Ask about this photo") { onAsk() }
-            MoreItem(Icons.Default.Share, "Send") { sharePhoto(context, photo.uri, settings); onDismiss() }
-            MoreItem(Icons.Default.TextFields, "Recognise Text") { onRecogniseText() }
-            MoreItem(Icons.Default.AddPhotoAlternate, "Add to Album") { onAddToAlbum() }
+            MoreItem(Icons.Default.QuestionAnswer, "Ask AI about this photo") { onAsk() }
+            MoreItem(Icons.Default.Share, "Share") { onShare() }
+            MoreItem(Icons.Default.TextFields, "Recognize text") { onRecogniseText() }
+            if (!photo.isSecure && photo.id >= 0) {
+                MoreItem(Icons.Default.DriveFileMove, "Move to album") { onMoveToAlbum() }
+            }
+            MoreItem(Icons.Default.ContentCopy, "Copy to album") { onCopyToAlbum() }
+            if (photo.isSecure) MoreItem(Icons.Default.LockOpen, "Restore to gallery") { onVault() }
+            else if (vaultEnabled && photo.id >= 0) MoreItem(Icons.Default.Lock, "Move to vault") { onVault() }
             MoreItem(Icons.Default.Info, "Details") { onDetails() }
             HorizontalDivider(Modifier.padding(vertical = 8.dp), thickness = 0.5.dp)
             ListItem(
@@ -560,7 +575,7 @@ private fun MoreItem(icon: androidx.compose.ui.graphics.vector.ImageVector, labe
     ListItem(
         headlineContent = { Text(label) },
         leadingContent = { Icon(icon, contentDescription = null) },
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick, onClickLabel = label)
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)
     )
 }
 
@@ -569,25 +584,23 @@ private fun MoreItem(icon: androidx.compose.ui.graphics.vector.ImageVector, labe
 private fun PhotoDetailsSheet(photo: Photo, onDismiss: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
         Column(Modifier.padding(16.dp).padding(bottom = 32.dp).verticalScroll(rememberScrollState())) {
-            Text("Photo Details", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, modifier = Modifier.semantics { heading() })
+            Text("Details", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(16.dp))
             DetailRow("File name", photo.displayName)
             DetailRow("Date taken", formatPhotoDate(photo.dateTaken))
             DetailRow("Album", photo.bucketName.ifBlank { "Unknown" })
             DetailRow("Dimensions", if (photo.width > 0) "${photo.width} × ${photo.height}" else "Unknown")
             DetailRow("Type", photo.mimeType.ifBlank { "Unknown" })
-            photo.latitude?.let { lat ->
-                photo.longitude?.let { lon ->
-                    DetailRow("Location", "%.4f, %.4f".format(lat, lon))
-                }
-            }
+            if (photo.size > 0) DetailRow("Size", formatBytes(photo.size))
+            photo.relativePath?.let { DetailRow("Folder", it.trimEnd('/')) }
+            if (photo.isSecure) DetailRow("Storage", "Encrypted vault")
         }
     }
 }
 
 @Composable
 private fun DetailRow(label: String, value: String) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp).semantics(mergeDescendants = true) {}) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         Text(label, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.width(110.dp))
         Text(value, style = MaterialTheme.typography.bodyMedium)
     }
@@ -599,7 +612,7 @@ private fun DetailRow(label: String, value: String) {
 private fun OcrBottomSheet(text: String?, isLoading: Boolean, onDismiss: () -> Unit, context: Context) {
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
         Column(Modifier.fillMaxWidth().padding(16.dp).padding(bottom = 32.dp)) {
-            Text("Recognised Text", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            Text("Recognized text", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(16.dp))
 
             if (isLoading && text == null) {
@@ -623,7 +636,8 @@ private fun OcrBottomSheet(text: String?, isLoading: Boolean, onDismiss: () -> U
                     Button(
                         onClick = {
                             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            clipboard.setPrimaryClip(ClipData.newPlainText("OCR Text", displayText))
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Recognized text", displayText))
+                            Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
                         },
                         enabled = displayText.isNotBlank(),
                         modifier = Modifier.weight(1f)
@@ -647,12 +661,10 @@ private fun OcrBottomSheet(text: String?, isLoading: Boolean, onDismiss: () -> U
     }
 }
 
-// FIX: onAlbumSelected unified as (String) -> Unit throughout.
-// Previously the composable typed the callback as (Album) -> Unit but then called
-// viewModel.addToAlbum(album) where addToAlbum expects a String — a compile-time type error.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AlbumPickerSheet(
+    title: String,
     albums: List<Album>,
     onDismiss: () -> Unit,
     onAlbumSelected: (String) -> Unit
@@ -662,12 +674,12 @@ private fun AlbumPickerSheet(
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(Modifier.padding(bottom = 32.dp)) {
-            Text("Add to Album", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(16.dp))
+            Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(16.dp))
 
             LazyColumn {
                 item {
                     ListItem(
-                        headlineContent = { Text("Create New Album", color = MaterialTheme.colorScheme.primary) },
+                        headlineContent = { Text("New album…", color = MaterialTheme.colorScheme.primary) },
                         leadingContent = { Icon(Icons.Default.CreateNewFolder, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
                         modifier = Modifier.clickable { showNewAlbumDialog = true }
                     )
@@ -695,19 +707,19 @@ private fun AlbumPickerSheet(
     if (showNewAlbumDialog) {
         AlertDialog(
             onDismissRequest = { showNewAlbumDialog = false },
-            title = { Text("New Album") },
+            title = { Text("New album") },
             text = {
                 OutlinedTextField(
                     value = newAlbumName,
                     onValueChange = { newAlbumName = it },
-                    label = { Text("Album Name") },
+                    label = { Text("Album name") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
             },
             confirmButton = {
                 Button(
-                    onClick = { onAlbumSelected(newAlbumName); showNewAlbumDialog = false },
+                    onClick = { onAlbumSelected(newAlbumName.trim()); showNewAlbumDialog = false },
                     enabled = newAlbumName.isNotBlank()
                 ) { Text("Create") }
             },

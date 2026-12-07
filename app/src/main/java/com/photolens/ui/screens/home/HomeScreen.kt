@@ -5,11 +5,10 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.provider.MediaStore
-import com.photolens.ui.screens.onboarding.OnboardingScreen
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -17,15 +16,15 @@ import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -35,29 +34,35 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
-import androidx.fragment.app.FragmentActivity
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.photolens.data.local.ModelDownloadService
 import com.photolens.data.model.*
-import com.photolens.ui.components.MarkdownBody
-import com.photolens.ui.components.parseMarkdown
-import com.photolens.ui.components.PhotoList
 import com.photolens.ui.Screen
+import com.photolens.ui.components.MarkdownBody
+import com.photolens.ui.components.PhotoList
+import com.photolens.ui.components.parseMarkdown
+import com.photolens.ui.screens.onboarding.OnboardingScreen
+import com.photolens.ui.screens.vault.VaultUnlockPrompt
 import com.photolens.util.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+private enum class AlbumPickMode { MOVE, COPY }
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     onPhotoClick: (Long) -> Unit,
     onNavigate: (String) -> Unit,
-    onAsk: (String) -> Unit,
+    onAsk: (List<Long>) -> Unit,
     viewModel: HomeViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val vaultUnlocked by viewModel.vaultUnlocked.collectAsStateWithLifecycle()
     val onboardingCompleted by viewModel.onboardingCompleted.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
@@ -67,29 +72,44 @@ fun HomeScreen(
     var actionCollection by remember { mutableStateOf<Album?>(null) }
     var showNewPhotoSheet by remember { mutableStateOf(false) }
     var showModelDownloadDialog by remember { mutableStateOf(false) }
-    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var deleteTargets by remember { mutableStateOf<List<Long>>(emptyList()) }
     var showSortSheet by remember { mutableStateOf(false) }
     var showFilterSheet by remember { mutableStateOf(false) }
     var showRenameDialog by remember { mutableStateOf<Album?>(null) }
-    var showAuthPrompt by remember { mutableStateOf<Album?>(null) }
+    var unlockTarget by remember { mutableStateOf<Album?>(null) }
     var showAlbumPickerForCopy by remember { mutableStateOf<Album?>(null) }
-    var showAlbumPickerForBulk by remember { mutableStateOf(false) }
+    var bulkPickMode by remember { mutableStateOf<AlbumPickMode?>(null) }
 
-    LaunchedEffect(onboardingCompleted) {
-        if (onboardingCompleted == true) {
-            val models = loadModels(context)
-            if (!models.any { ModelDownloadService.isModelDownloaded(context, it.filename) }) {
-                showModelDownloadDialog = true
+    LaunchedEffect(Unit) {
+        viewModel.events.collect { event ->
+            when (event) {
+                is HomeEvent.Message -> Toast.makeText(context, event.text, Toast.LENGTH_SHORT).show()
+                is HomeEvent.Share -> launchShare(context, event.uris)
+                is HomeEvent.OpenPhoto -> onPhotoClick(event.id)
             }
         }
     }
 
-    val photoPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        uri?.let { onNavigate("photo/-1?uri=${it}") }
+    LaunchedEffect(onboardingCompleted) {
+        if (onboardingCompleted == true) {
+            val anyModel = withContext(Dispatchers.IO) {
+                loadModels(context).any { ModelDownloadService.isModelDownloaded(context, it.filename) }
+            }
+            if (!anyModel) showModelDownloadDialog = true
+        }
     }
-    var tempPhotoUri by remember { mutableStateOf<Uri?>(null) }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+        uri?.let(viewModel::onPhotoPicked)
+    }
+    // Survives process death while the camera app is in front.
+    var cameraFilePath by rememberSaveable { mutableStateOf<String?>(null) }
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success: Boolean ->
-        if (success) tempPhotoUri?.let { onNavigate("photo/-1?uri=${it}") }
+        val file = cameraFilePath?.let(::File)
+        cameraFilePath = null
+        if (file != null) {
+            if (success) viewModel.onCameraCaptured(file) else file.delete()
+        }
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -98,30 +118,31 @@ fun HomeScreen(
             if (uiState.isSelectionMode) {
                 SelectionTopBar(
                     selectedCount = uiState.selectedPhotoIds.size,
+                    vaultEnabled = settings.enableSecureCollections,
                     onClearSelection = viewModel::clearSelection,
                     onFavorite = { viewModel.bulkFavorite(true) },
-                    onGenerate = { viewModel.bulkGenerateDescriptions() },
-                    onShare = {
-                        val selectedPhotos = uiState.photos.filter { uiState.selectedPhotoIds.contains(it.id) }
-                        sharePhotos(context, selectedPhotos.map { it.uri }, settings)
-                    },
-                    onDelete = { showDeleteConfirm = true },
-                    onAddToCollection = { showAlbumPickerForBulk = true },
-                    onRecognizeText = viewModel::bulkRecognizeText
+                    onGenerate = viewModel::bulkGenerateDescriptions,
+                    onShare = viewModel::bulkShare,
+                    onDelete = { deleteTargets = uiState.selectedPhotoIds.toList() },
+                    onMoveToAlbum = { bulkPickMode = AlbumPickMode.MOVE },
+                    onCopyToAlbum = { bulkPickMode = AlbumPickMode.COPY },
+                    onAsk = { onAsk(uiState.selectedPhotoIds.take(MAX_CHAT_PHOTOS)); viewModel.clearSelection() },
+                    onRecognizeText = viewModel::bulkRecognizeText,
+                    onSecure = viewModel::bulkSecure
                 )
             } else {
                 HomeTopBar(
                     showSearch = showSearchBar,
                     searchQuery = uiState.searchQuery,
                     viewMode = uiState.viewMode,
-                    currentAlbum = uiState.currentAlbum,
-                    currentSmartCategory = uiState.currentSmartCategory,
                     selectedTab = uiState.selectedTab,
-                    onSearchToggle = { showSearchBar = !showSearchBar },
+                    onSearchToggle = {
+                        if (showSearchBar) viewModel.onSearch("")
+                        showSearchBar = !showSearchBar
+                    },
                     onSearchChange = viewModel::onSearch,
                     onToggleView = viewModel::toggleViewMode,
-                    onMoreClick = { showMoreMenu = true },
-                    onClearFilter = { viewModel.setAlbum(null); viewModel.setSmartCategory(null) }
+                    onMoreClick = { showMoreMenu = true }
                 )
             }
         },
@@ -129,55 +150,60 @@ fun HomeScreen(
             HomeBottomBar(selectedTab = uiState.selectedTab, onTabSelected = viewModel::setTab)
         },
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = { showNewPhotoSheet = true },
-                modifier = Modifier.semantics { contentDescription = "New Photo" }
-            ) { Icon(Icons.Default.Add, contentDescription = null) }
+            if (!uiState.isSelectionMode) {
+                FloatingActionButton(onClick = { showNewPhotoSheet = true }) {
+                    Icon(Icons.Default.Add, contentDescription = "New photo")
+                }
+            }
         }
     ) { padding ->
         Box(Modifier.padding(padding)) {
             if (uiState.isLoading) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(modifier = Modifier.semantics { contentDescription = "Loading photos" })
-                }
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
             } else {
                 when (uiState.selectedTab) {
                     0, 2 -> {
-                        PhotoList(
-                            photos = uiState.filteredPhotos,
-                            viewMode = uiState.viewMode,
-                            gridColumns = uiState.gridColumns,
-                            showDescriptionInGallery = uiState.showDescriptionInGallery,
-                            isSelectionMode = uiState.isSelectionMode,
-                            selectedPhotoIds = uiState.selectedPhotoIds,
-                            onPhotoClick = { id ->
-                                if (uiState.isSelectionMode) viewModel.togglePhotoSelection(id) else onPhotoClick(id)
-                            },
-                            onPhotoLongClick = { photo ->
-                                if (uiState.isSelectionMode) viewModel.togglePhotoSelection(photo.id) else actionPhoto = photo
-                            },
-                            onVisibleChanged = viewModel::onVisiblePhotosChanged
-                        )
+                        if (uiState.filteredPhotos.isEmpty()) {
+                            EmptyGallery(
+                                text = when {
+                                    uiState.searchQuery.isNotBlank() -> "No photos match \"${uiState.searchQuery}\""
+                                    uiState.selectedTab == 2 -> "No favorites yet"
+                                    else -> "No photos found"
+                                }
+                            )
+                        } else {
+                            PhotoList(
+                                photos = uiState.filteredPhotos,
+                                viewMode = uiState.viewMode,
+                                gridColumns = uiState.gridColumns,
+                                showDescriptionInGallery = uiState.showDescriptionInGallery,
+                                isSelectionMode = uiState.isSelectionMode,
+                                selectedPhotoIds = uiState.selectedPhotoIds,
+                                onPhotoClick = { id ->
+                                    if (uiState.isSelectionMode) viewModel.togglePhotoSelection(id) else onPhotoClick(id)
+                                },
+                                onPhotoLongClick = { photo ->
+                                    if (uiState.isSelectionMode) viewModel.togglePhotoSelection(photo.id) else actionPhoto = photo
+                                },
+                                onVisibleChanged = viewModel::onVisiblePhotosChanged,
+                                onActiveChanged = viewModel::onGalleryActiveChanged
+                            )
+                        }
                     }
                     1 -> {
                         CollectionsContent(
                             albums = uiState.albums,
                             smartCollections = uiState.smartCollections,
-                            hasAnyDescriptions = uiState.photos.any { it.descriptionState == DescriptionState.GENERATED },
+                            hasAnyDescriptions = uiState.hasAnyDescriptions,
                             onAlbumClick = { album ->
-                                if (album.isSecure) showAuthPrompt = album
-                                else onNavigate(Screen.List.createRoute(album.name))
+                                if (album.isSecure && !vaultUnlocked) unlockTarget = album
+                                else onNavigate(Screen.List.createRoute(album.name, secure = album.isSecure))
                             },
-                            onSmartClick = { name ->
-                                val album = uiState.smartCollections.find { it.name == name }
-                                if (album?.isSecure == true) showAuthPrompt = album
-                                else onNavigate(Screen.List.createRoute(name))
-                            },
+                            onSmartClick = { name -> onNavigate(Screen.List.createRoute(name)) },
                             onRefreshSmart = viewModel::loadSmartCollections,
                             onAlbumLongClick = { actionCollection = it },
                             onSmartLongClick = { actionCollection = it },
-                            autoRefresh = settings.autoRefreshCollections,
-                            onGoGenerateDescriptions = { onNavigate("settings") }
+                            onGoGenerateDescriptions = { onNavigate(Screen.Settings.route) }
                         )
                     }
                 }
@@ -210,7 +236,9 @@ fun HomeScreen(
 
             actionCollection?.let { album ->
                 CollectionActionsSheet(
-                    album = album, isSecure = album.isSecure,
+                    album = album,
+                    vaultEnabled = settings.enableSecureCollections,
+                    isSmart = uiState.smartCollections.any { it.id == album.id && it.name == album.name },
                     onDismiss = { actionCollection = null },
                     onShare = { viewModel.shareCollection(album) },
                     onCopyAll = { showAlbumPickerForCopy = album },
@@ -220,20 +248,27 @@ fun HomeScreen(
                 )
             }
 
-            if (showAlbumPickerForCopy != null) {
+            showAlbumPickerForCopy?.let { source ->
                 AlbumPickerSheet(
-                    albums = uiState.albums, onDismiss = { showAlbumPickerForCopy = null },
-                    onAlbumSelected = { targetAlbum ->
-                        showAlbumPickerForCopy?.let { viewModel.copyCollectionTo(it, targetAlbum.name) }
+                    title = "Copy ${source.name} to…",
+                    albums = uiState.albums.filter { !it.isSecure && it.name != source.name },
+                    onDismiss = { showAlbumPickerForCopy = null },
+                    onAlbumSelected = { name ->
+                        viewModel.copyCollectionTo(source, name)
                         showAlbumPickerForCopy = null
                     }
                 )
             }
 
-            if (showAlbumPickerForBulk) {
+            bulkPickMode?.let { mode ->
                 AlbumPickerSheet(
-                    albums = uiState.albums, onDismiss = { showAlbumPickerForBulk = false },
-                    onAlbumSelected = { album -> viewModel.bulkAddToCollection(album.name); showAlbumPickerForBulk = false }
+                    title = if (mode == AlbumPickMode.MOVE) "Move to album" else "Copy to album",
+                    albums = uiState.albums.filter { !it.isSecure },
+                    onDismiss = { bulkPickMode = null },
+                    onAlbumSelected = { name ->
+                        viewModel.bulkAddToCollection(name, copy = mode == AlbumPickMode.COPY)
+                        bulkPickMode = null
+                    }
                 )
             }
 
@@ -241,28 +276,23 @@ fun HomeScreen(
                 var newName by remember { mutableStateOf(album.name) }
                 AlertDialog(
                     onDismissRequest = { showRenameDialog = null },
-                    title = { Text("Rename Collection") },
+                    title = { Text("Rename album") },
                     text = {
-                        OutlinedTextField(value = newName, onValueChange = { newName = it }, label = { Text("Collection Name") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
+                        OutlinedTextField(value = newName, onValueChange = { newName = it }, label = { Text("Album name") }, singleLine = true, modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
                     },
                     confirmButton = {
-                        Button(onClick = { viewModel.renameCollection(album, newName); showRenameDialog = null }, enabled = newName.isNotBlank() && newName != album.name) { Text("Rename") }
+                        Button(onClick = { viewModel.renameCollection(album, newName); showRenameDialog = null }, enabled = newName.isNotBlank() && newName.trim() != album.name) { Text("Rename") }
                     },
                     dismissButton = { TextButton(onClick = { showRenameDialog = null }) { Text("Cancel") } }
                 )
             }
 
-            showAuthPrompt?.let { album ->
-                val activity = context as? FragmentActivity
-                if (activity != null) {
-                    LaunchedEffect(album) {
-                        authenticate(activity = activity, title = "Unlock ${album.name}",
-                            onSuccess = { onNavigate(Screen.List.createRoute(album.name)); showAuthPrompt = null },
-                            onError = { showAuthPrompt = null })
-                    }
-                } else {
-                    LaunchedEffect(album) { onNavigate(Screen.List.createRoute(album.name)); showAuthPrompt = null }
-                }
+            unlockTarget?.let { album ->
+                VaultUnlockPrompt(
+                    title = "Unlock ${album.name}",
+                    onUnlocked = { unlockTarget = null; onNavigate(Screen.List.createRoute(album.name, secure = true)) },
+                    onDismiss = { unlockTarget = null }
+                )
             }
 
             if (showNewPhotoSheet) {
@@ -270,58 +300,70 @@ fun HomeScreen(
                     onDismiss = { showNewPhotoSheet = false },
                     onTakePhoto = {
                         showNewPhotoSheet = false
-                        val file = File(context.cacheDir, "temp_photo_${System.currentTimeMillis()}.jpg")
+                        val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+                        val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
+                        cameraFilePath = file.absolutePath
                         val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
-                        tempPhotoUri = uri; cameraLauncher.launch(uri)
+                        try {
+                            cameraLauncher.launch(uri)
+                        } catch (e: android.content.ActivityNotFoundException) {
+                            cameraFilePath = null
+                            Toast.makeText(context, "No camera app found", Toast.LENGTH_SHORT).show()
+                        }
                     },
-                    onUploadPhoto = { showNewPhotoSheet = false; photoPickerLauncher.launch("image/*") }
+                    onUploadPhoto = {
+                        showNewPhotoSheet = false
+                        photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    }
                 )
             }
 
             if (showModelDownloadDialog) {
                 AlertDialog(
                     onDismissRequest = { showModelDownloadDialog = false },
-                    title = { Text("Model not downloaded") },
-                    text = { Text("An offline AI Model isn't downloaded on your device. Without it, you'll be able to browse photos like a normal gallery. For offline image description and question-answering, a model needs to be downloaded. Would you want to download a model now?") },
-                    confirmButton = { Button(onClick = { showModelDownloadDialog = false; onNavigate("model_config") }) { Text("Yes") } },
-                    dismissButton = { TextButton(onClick = { showModelDownloadDialog = false }) { Text("No") } }
+                    title = { Text("No AI model yet") },
+                    text = { Text("PhotoLens works as a normal gallery without a model. To describe photos and ask questions about them offline, download an AI model. Download one now?") },
+                    confirmButton = { Button(onClick = { showModelDownloadDialog = false; onNavigate(Screen.ModelConfig.route) }) { Text("Choose a model") } },
+                    dismissButton = { TextButton(onClick = { showModelDownloadDialog = false }) { Text("Not now") } }
                 )
             }
 
             actionPhoto?.let { photo ->
                 PhotoActionsSheet(
-                    photo = photo, onDismiss = { actionPhoto = null },
+                    onDismiss = { actionPhoto = null },
                     onPhotoClick = { onPhotoClick(photo.id); actionPhoto = null },
                     onGenerate = { viewModel.requestManualGeneration(photo.id) },
-                    onAsk = { actionPhoto = null; onAsk(photo.uri.toString()) },
+                    onAsk = { actionPhoto = null; onAsk(listOf(photo.id)) },
+                    onShare = { viewModel.sharePhoto(photo) },
                     onRecognizeText = { actionPhoto = null; viewModel.recognizeText(photo) },
-                    onDelete = { showDeleteConfirm = true },
-                    onSelect = { viewModel.togglePhotoSelection(photo.id); actionPhoto = null },
-                    context = context, settings = settings
+                    onDelete = { deleteTargets = listOf(photo.id) },
+                    onSelect = { viewModel.togglePhotoSelection(photo.id); actionPhoto = null }
                 )
             }
 
-            if (showDeleteConfirm) {
+            if (deleteTargets.isNotEmpty()) {
+                val count = deleteTargets.size
                 AlertDialog(
-                    onDismissRequest = { showDeleteConfirm = false },
-                    title = { Text("Delete Photo?") },
-                    text = { Text("Are you sure you want to delete this photo from your device?") },
+                    onDismissRequest = { deleteTargets = emptyList() },
+                    title = { Text(if (count == 1) "Delete photo?" else "Delete $count photos?") },
+                    text = { Text(if (count == 1) "This photo will be deleted from your device." else "These photos will be deleted from your device.") },
                     confirmButton = {
-                        TextButton(onClick = { actionPhoto?.let { viewModel.deletePhoto(it.id) }; showDeleteConfirm = false; actionPhoto = null }) {
-                            Text("Delete", color = MaterialTheme.colorScheme.error)
-                        }
+                        TextButton(onClick = {
+                            if (uiState.isSelectionMode && deleteTargets.toSet() == uiState.selectedPhotoIds) viewModel.bulkDelete()
+                            else deleteTargets.forEach(viewModel::deletePhoto)
+                            deleteTargets = emptyList()
+                            actionPhoto = null
+                        }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
                     },
-                    dismissButton = { TextButton(onClick = { showDeleteConfirm = false }) { Text("Cancel") } }
+                    dismissButton = { TextButton(onClick = { deleteTargets = emptyList() }) { Text("Cancel") } }
                 )
             }
 
             if (uiState.ocrText != null || uiState.isOcrLoading) {
-                OcrBottomSheet(text = uiState.ocrText, isLoading = uiState.isOcrLoading, onDismiss = viewModel::clearOcr, context = context, settings = settings, viewModel = viewModel)
+                OcrBottomSheet(text = uiState.ocrText, isLoading = uiState.isOcrLoading, onDismiss = viewModel::clearOcr, context = context)
             }
 
-            uiState.securityProgress?.let { progress ->
-                SecurityProgressBottomSheet(label = uiState.securityOperationLabel, progress = progress)
-            }
+            uiState.busyLabel?.let { BusySheet(label = it, progress = uiState.busyProgress) }
         }
     }
     if (onboardingCompleted == false) {
@@ -330,52 +372,50 @@ fun HomeScreen(
     } // end outer Box
 }
 
+/** Most photos attached to one chat. */
+const val MAX_CHAT_PHOTOS = 5
+
+@Composable
+private fun EmptyGallery(text: String) {
+    Column(Modifier.fillMaxSize().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Icon(Icons.Outlined.PhotoLibrary, contentDescription = null, modifier = Modifier.size(56.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.height(12.dp))
+        Text(text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+    }
+}
+
 // ─── Top bars ────────────────────────────────────────────────────────────────
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HomeTopBar(
-    showSearch: Boolean, searchQuery: String, viewMode: ViewMode,
-    currentAlbum: Album?, currentSmartCategory: String?, selectedTab: Int,
+    showSearch: Boolean, searchQuery: String, viewMode: ViewMode, selectedTab: Int,
     onSearchToggle: () -> Unit, onSearchChange: (String) -> Unit,
-    onToggleView: () -> Unit, onMoreClick: () -> Unit, onClearFilter: () -> Unit
+    onToggleView: () -> Unit, onMoreClick: () -> Unit
 ) {
     if (showSearch) {
         SearchBar(
             query = searchQuery, onQueryChange = onSearchChange, onSearch = {},
             active = false, onActiveChange = {},
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-            leadingIcon = { IconButton(onClick = onSearchToggle) { Icon(Icons.Default.ArrowBack, contentDescription = "Back") } },
+            leadingIcon = { IconButton(onClick = onSearchToggle) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close search") } },
             trailingIcon = { if (searchQuery.isNotEmpty()) IconButton(onClick = { onSearchChange("") }) { Icon(Icons.Default.Clear, contentDescription = "Clear search") } },
-            placeholder = { Text("Search photos") }
+            placeholder = { Text("Search photos, text and descriptions") }
         ) {}
     } else {
         TopAppBar(
             title = {
-                val title = when {
-                    currentAlbum != null -> currentAlbum.name
-                    currentSmartCategory != null -> currentSmartCategory
-                    selectedTab == 1 -> "Collections"
-                    selectedTab == 2 -> "Favorites"
-                    else -> "PhotoLens"
-                }
-                Column {
-                    Text(text = title, style = MaterialTheme.typography.titleLarge)
-                    if (currentAlbum != null || currentSmartCategory != null) {
-                        Text(if ((currentAlbum?.photoCount ?: 0) > 0) "${currentAlbum?.photoCount} photos" else "AI Collection", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            },
-            navigationIcon = {
-                if (currentAlbum != null || currentSmartCategory != null)
-                    IconButton(onClick = onClearFilter) { Icon(Icons.Default.Close, contentDescription = "Clear filter") }
+                Text(
+                    text = when (selectedTab) { 1 -> "Collections"; 2 -> "Favorites"; else -> "PhotoLens" },
+                    style = MaterialTheme.typography.titleLarge
+                )
             },
             actions = {
                 IconButton(onClick = onSearchToggle) { Icon(Icons.Default.Search, contentDescription = "Search") }
                 if (selectedTab != 1) {
                     IconButton(onClick = onToggleView) {
-                        Icon(if (viewMode == ViewMode.GRID) Icons.Default.ViewList else Icons.Default.GridView,
-                            contentDescription = if (viewMode == ViewMode.GRID) "Switch to list view" else "Switch to grid view")
+                        Icon(if (viewMode == ViewMode.GRID) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
+                            contentDescription = if (viewMode == ViewMode.GRID) "List view" else "Grid view")
                     }
                 }
                 IconButton(onClick = onMoreClick) { Icon(Icons.Default.MoreVert, contentDescription = "More options") }
@@ -387,24 +427,32 @@ private fun HomeTopBar(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SelectionTopBar(
-    selectedCount: Int, onClearSelection: () -> Unit, onFavorite: () -> Unit,
+    selectedCount: Int, vaultEnabled: Boolean, onClearSelection: () -> Unit, onFavorite: () -> Unit,
     onGenerate: () -> Unit, onShare: () -> Unit, onDelete: () -> Unit,
-    onAddToCollection: () -> Unit, onRecognizeText: () -> Unit
+    onMoveToAlbum: () -> Unit, onCopyToAlbum: () -> Unit, onAsk: () -> Unit,
+    onRecognizeText: () -> Unit, onSecure: () -> Unit
 ) {
     var showMoreActions by remember { mutableStateOf(false) }
     TopAppBar(
-        title = { Text("$selectedCount photo${if (selectedCount > 1) "s" else ""} selected") },
+        title = { Text("$selectedCount selected") },
         navigationIcon = { IconButton(onClick = onClearSelection) { Icon(Icons.Default.Close, contentDescription = "Clear selection") } },
         actions = {
             IconButton(onClick = onShare) { Icon(Icons.Default.Share, contentDescription = "Share") }
-            IconButton(onClick = onAddToCollection) { Icon(Icons.Default.CreateNewFolder, contentDescription = "Add to collection") }
+            IconButton(onClick = onAsk) { Icon(Icons.Default.QuestionAnswer, contentDescription = "Ask AI about selected photos") }
             IconButton(onClick = onDelete) { Icon(Icons.Default.Delete, contentDescription = "Delete") }
             Box {
-                IconButton(onClick = { showMoreActions = true }) { Icon(Icons.Default.MoreVert, contentDescription = "More bulk actions") }
+                IconButton(onClick = { showMoreActions = true }) { Icon(Icons.Default.MoreVert, contentDescription = "More actions") }
                 DropdownMenu(expanded = showMoreActions, onDismissRequest = { showMoreActions = false }) {
                     DropdownMenuItem(text = { Text("Add to favorites") }, onClick = { onFavorite(); showMoreActions = false }, leadingIcon = { Icon(Icons.Default.Favorite, null) })
+                    DropdownMenuItem(text = { Text("Move to album") }, onClick = { onMoveToAlbum(); showMoreActions = false }, leadingIcon = { Icon(Icons.Default.DriveFileMove, null) })
+                    DropdownMenuItem(text = { Text("Copy to album") }, onClick = { onCopyToAlbum(); showMoreActions = false }, leadingIcon = { Icon(Icons.Default.ContentCopy, null) })
                     DropdownMenuItem(text = { Text("Generate descriptions") }, onClick = { onGenerate(); showMoreActions = false }, leadingIcon = { Icon(Icons.Default.AutoAwesome, null) })
-                    DropdownMenuItem(text = { Text("Recognize text") }, onClick = { onRecognizeText(); showMoreActions = false }, leadingIcon = { Icon(Icons.Default.TextFields, null) })
+                    if (selectedCount == 1) {
+                        DropdownMenuItem(text = { Text("Recognize text") }, onClick = { onRecognizeText(); showMoreActions = false }, leadingIcon = { Icon(Icons.Default.TextFields, null) })
+                    }
+                    if (vaultEnabled) {
+                        DropdownMenuItem(text = { Text("Move to vault") }, onClick = { onSecure(); showMoreActions = false }, leadingIcon = { Icon(Icons.Default.Lock, null) })
+                    }
                 }
             }
         },
@@ -427,14 +475,13 @@ private fun HomeBottomBar(selectedTab: Int, onTabSelected: (Int) -> Unit) {
 private fun CollectionsContent(
     albums: List<Album>,
     smartCollections: List<Album>,
-    hasAnyDescriptions: Boolean,           // FIX: new param — drives the empty state
+    hasAnyDescriptions: Boolean,
     onAlbumClick: (Album) -> Unit,
     onSmartClick: (String) -> Unit,
     onRefreshSmart: () -> Unit,
     onAlbumLongClick: (Album) -> Unit,
     onSmartLongClick: (Album) -> Unit,
-    autoRefresh: Boolean,
-    onGoGenerateDescriptions: () -> Unit   // FIX: new param — CTA in empty state
+    onGoGenerateDescriptions: () -> Unit
 ) {
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
@@ -445,14 +492,12 @@ private fun CollectionsContent(
     ) {
         item(span = { GridItemSpan(maxLineSpan) }) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("AI Smart Collections", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f).semantics { heading() })
+                Text("Smart collections", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary, modifier = Modifier.weight(1f))
                 IconButton(onClick = onRefreshSmart) { Icon(Icons.Default.Refresh, contentDescription = "Refresh smart collections") }
             }
         }
 
         if (smartCollections.isEmpty()) {
-            // FIX: Show a meaningful empty state instead of a blank grid.
-            // The message differs depending on whether the user has any descriptions at all.
             item(span = { GridItemSpan(maxLineSpan) }) {
                 SmartCollectionsEmptyState(
                     hasAnyDescriptions = hasAnyDescriptions,
@@ -466,7 +511,7 @@ private fun CollectionsContent(
         }
 
         item(span = { GridItemSpan(maxLineSpan) }) {
-            Text("Local Albums", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 16.dp).semantics { heading() })
+            Text("Albums", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 16.dp))
         }
 
         items(albums) { album ->
@@ -475,7 +520,6 @@ private fun CollectionsContent(
     }
 }
 
-// FIX: New composable — friendly empty state for the AI Smart Collections section.
 @Composable
 private fun SmartCollectionsEmptyState(hasAnyDescriptions: Boolean, onGoGenerate: () -> Unit) {
     Card(
@@ -496,9 +540,9 @@ private fun SmartCollectionsEmptyState(hasAnyDescriptions: Boolean, onGoGenerate
             )
             Text(
                 text = if (hasAnyDescriptions) {
-                    "Tap Refresh to rebuild collections from your existing descriptions."
+                    "Categorise photos (or turn on auto-categorise in Settings) to build smart collections."
                 } else {
-                    "Generate AI descriptions for your photos and they'll be automatically grouped into smart collections here."
+                    "Describe and categorise your photos with AI and they'll be grouped into smart collections here."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -508,7 +552,7 @@ private fun SmartCollectionsEmptyState(hasAnyDescriptions: Boolean, onGoGenerate
                 Button(onClick = onGoGenerate) {
                     Icon(Icons.Default.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Enable auto-descriptions")
+                    Text("Open AI settings")
                 }
             }
         }
@@ -529,7 +573,7 @@ private fun SmartCollectionCard(album: Album, onClick: () -> Unit, onLongClick: 
             Column(Modifier.padding(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(text = album.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    if (album.isSecure) Icon(Icons.Default.Lock, contentDescription = "Secure collection", modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                    if (album.isSecure) Icon(Icons.Default.Lock, contentDescription = "Vault album", modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
                 }
                 Text(text = "${album.photoCount} photos", style = MaterialTheme.typography.bodySmall)
             }
@@ -546,7 +590,7 @@ private fun AlbumCard(album: Album, onClick: () -> Unit, onLongClick: () -> Unit
             Column(Modifier.padding(8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(text = album.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    if (album.isSecure) Icon(Icons.Default.Lock, contentDescription = "Secure collection", modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                    if (album.isSecure) Icon(Icons.Default.Lock, contentDescription = "Vault album", modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
                 }
                 Text(text = "${album.photoCount} photos", style = MaterialTheme.typography.bodySmall)
             }
@@ -558,15 +602,15 @@ private fun AlbumCard(album: Album, onClick: () -> Unit, onLongClick: () -> Unit
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CollectionActionsSheet(album: Album, isSecure: Boolean, onDismiss: () -> Unit, onShare: () -> Unit, onCopyAll: () -> Unit, onRename: () -> Unit, onSecure: () -> Unit, onUnsecure: () -> Unit) {
+private fun CollectionActionsSheet(album: Album, vaultEnabled: Boolean, isSmart: Boolean, onDismiss: () -> Unit, onShare: () -> Unit, onCopyAll: () -> Unit, onRename: () -> Unit, onSecure: () -> Unit, onUnsecure: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
         Column(Modifier.padding(bottom = 32.dp)) {
-            Text(album.name, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(16.dp).semantics { heading() })
-            MoreMenuItem(Icons.Default.Share, "Share all images") { onShare(); onDismiss() }
-            MoreMenuItem(Icons.Default.ContentCopy, "Copy all to another collection") { onCopyAll(); onDismiss() }
-            MoreMenuItem(Icons.Default.Edit, "Rename collection") { onRename(); onDismiss() }
-            if (isSecure) MoreMenuItem(Icons.Default.LockOpen, "Make collection public") { onUnsecure(); onDismiss() }
-            else MoreMenuItem(Icons.Default.Security, "Make collection secure") { onSecure(); onDismiss() }
+            Text(album.name, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(16.dp))
+            MoreMenuItem(Icons.Default.Share, "Share all") { onShare(); onDismiss() }
+            MoreMenuItem(Icons.Default.ContentCopy, "Copy all to another album") { onCopyAll(); onDismiss() }
+            if (!isSmart && !album.isSecure) MoreMenuItem(Icons.Default.Edit, "Rename album") { onRename(); onDismiss() }
+            if (album.isSecure) MoreMenuItem(Icons.Default.LockOpen, "Restore to gallery") { onUnsecure(); onDismiss() }
+            else if (vaultEnabled) MoreMenuItem(Icons.Default.Lock, "Move to vault") { onSecure(); onDismiss() }
         }
     }
 }
@@ -577,18 +621,17 @@ private fun MoreOptionsMenu(onDismiss: () -> Unit, onNavigate: (String) -> Unit,
     val context = LocalContext.current
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
         Column(Modifier.padding(bottom = 32.dp)) {
-            MoreMenuItem(Icons.Default.Sort, "Sort by") { onSort() }
+            MoreMenuItem(Icons.AutoMirrored.Filled.Sort, "Sort by") { onSort() }
             MoreMenuItem(Icons.Default.FilterList, "Filter") { onFilter() }
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
             MoreMenuItem(Icons.Default.Settings, "Settings") { onNavigate("settings") }
-            MoreMenuItem(Icons.Default.Psychology, "Models manager") { onNavigate("model_config") }
-            MoreMenuItem(Icons.Default.Help, "Help & Support") { onNavigate("help_support") }
+            MoreMenuItem(Icons.Default.Psychology, "AI models") { onNavigate("model_config") }
+            MoreMenuItem(Icons.AutoMirrored.Filled.Help, "Help & Support") { onNavigate("help_support") }
             MoreMenuItem(Icons.Default.Info, "About PhotoLens") { onNavigate("about") }
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
             MoreMenuItem(Icons.Default.Share, "Share PhotoLens") {
-                val shareText = "PhotoLens gives photos a voice ❤️\n\n" +
-                    "It's a free, offline AI photo gallery that describes every image in natural language — " +
-                    "so anyone can truly experience their memories, including those with visual impairments.\n\n" +
+                val shareText = "PhotoLens is a free photo gallery with an offline AI assistant: it describes photos, " +
+                    "reads text in them, sorts them into smart collections and answers questions — all on your device.\n\n" +
                     "Download it free: https://photolens.susantswain.com/download"
                 context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
@@ -598,7 +641,7 @@ private fun MoreOptionsMenu(onDismiss: () -> Unit, onNavigate: (String) -> Unit,
             }
             MoreMenuItem(Icons.Default.PrivacyTip, "Privacy Policy") { onNavigate("privacy_policy"); onDismiss() }
             MoreMenuItem(Icons.Default.Description, "Terms of Use") { onNavigate("terms"); onDismiss() }
-            MoreMenuItem(Icons.Default.LibraryBooks, "Open-source licenses") { onNavigate("oss_licenses"); onDismiss() }
+            MoreMenuItem(Icons.AutoMirrored.Filled.LibraryBooks, "Open-source licenses") { onNavigate("oss_licenses"); onDismiss() }
             MoreMenuItem(Icons.Default.Language, "PhotoLens Website") {
                 context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://photolens.susantswain.com")))
                 onDismiss()
@@ -614,7 +657,7 @@ private fun MoreOptionsMenu(onDismiss: () -> Unit, onNavigate: (String) -> Unit,
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MoreMenuItem(icon: ImageVector, label: String, onClick: () -> Unit) {
-    ListItem(headlineContent = { Text(label) }, leadingContent = { Icon(icon, null) }, modifier = Modifier.fillMaxWidth().clickable(onClickLabel = label) { onClick() })
+    ListItem(headlineContent = { Text(label) }, leadingContent = { Icon(icon, null) }, modifier = Modifier.fillMaxWidth().clickable { onClick() })
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -622,14 +665,14 @@ private fun MoreMenuItem(icon: ImageVector, label: String, onClick: () -> Unit) 
 private fun SortBottomSheet(currentOption: SortOption, onDismiss: () -> Unit, onSortChange: (SortOption) -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
         Column(Modifier.padding(bottom = 32.dp)) {
-            Text("Sort Photos By", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(16.dp).semantics { heading() })
-            SortOption.values().forEach { option ->
+            Text("Sort Photos By", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(16.dp))
+            SortOption.entries.forEach { option ->
                 val label = when (option) {
                     SortOption.DATE_TAKEN_DESC -> "Date taken (newest first)"
                     SortOption.DATE_TAKEN_ASC -> "Date taken (oldest first)"
                     SortOption.DATE_ADDED_DESC -> "Date added (newest first)"
                     SortOption.DATE_ADDED_ASC -> "Date added (oldest first)"
-                    SortOption.FILE_NAME_ASC -> "File Name (A-Z)"
+                    SortOption.FILE_NAME_ASC -> "File name (A-Z)"
                     SortOption.FILE_NAME_DESC -> "File name (Z-A)"
                     SortOption.FILE_SIZE_DESC -> "File size (largest first)"
                     SortOption.FILE_SIZE_ASC -> "File size (smallest first)"
@@ -642,45 +685,44 @@ private fun SortBottomSheet(currentOption: SortOption, onDismiss: () -> Unit, on
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-private fun FilterBottomSheet(settings: AppSettings, onDismiss: () -> Unit, onFilterChange: (AppSettings) -> Unit) {
+private fun FilterBottomSheet(settings: AppSettings, onDismiss: () -> Unit, onFilterChange: ((AppSettings) -> AppSettings) -> Unit) {
     val context = LocalContext.current
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
         Column(Modifier.padding(horizontal = 16.dp).padding(bottom = 32.dp).verticalScroll(rememberScrollState())) {
-            Text("Filter Media", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 16.dp).semantics { heading() })
-            FilterToggleRow("Show Videos", settings.showVideos) { onFilterChange(settings.copy(showVideos = it)) }
-            FilterToggleRow("Show Screenshots", settings.showScreenshots) { onFilterChange(settings.copy(showScreenshots = it)) }
-            FilterToggleRow("Show RAW Photos", settings.showRawPhotos) { onFilterChange(settings.copy(showRawPhotos = it)) }
-            FilterToggleRow("Show Hidden Files", settings.showHiddenFiles) { onFilterChange(settings.copy(showHiddenFiles = it)) }
-            FilterToggleRow("Group Similar Photos", settings.groupSimilar) { onFilterChange(settings.copy(groupSimilar = it)) }
+            Text("Filter", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, modifier = Modifier.padding(vertical = 16.dp))
+            FilterToggleRow("Show videos", settings.showVideos) { v -> onFilterChange { it.copy(showVideos = v) } }
+            FilterToggleRow("Show screenshots", settings.showScreenshots) { v -> onFilterChange { it.copy(showScreenshots = v) } }
+            FilterToggleRow("Show RAW photos", settings.showRawPhotos) { v -> onFilterChange { it.copy(showRawPhotos = v) } }
+            FilterToggleRow("Show hidden files", settings.showHiddenFiles) { v -> onFilterChange { it.copy(showHiddenFiles = v) } }
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
             Text("Dimensions", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = if (settings.minWidth > 0) settings.minWidth.toString() else "", onValueChange = { onFilterChange(settings.copy(minWidth = it.toIntOrNull() ?: 0)) }, label = { Text("Min Width") }, modifier = Modifier.weight(1f), singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
-                OutlinedTextField(value = if (settings.maxWidth < Int.MAX_VALUE) settings.maxWidth.toString() else "", onValueChange = { onFilterChange(settings.copy(maxWidth = it.toIntOrNull() ?: Int.MAX_VALUE)) }, label = { Text("Max Width") }, modifier = Modifier.weight(1f), singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
+                OutlinedTextField(value = if (settings.minWidth > 0) settings.minWidth.toString() else "", onValueChange = { v -> onFilterChange { it.copy(minWidth = v.filter(Char::isDigit).toIntOrNull() ?: 0) } }, label = { Text("Min Width") }, modifier = Modifier.weight(1f), singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
+                OutlinedTextField(value = if (settings.maxWidth < Int.MAX_VALUE) settings.maxWidth.toString() else "", onValueChange = { v -> onFilterChange { it.copy(maxWidth = v.filter(Char::isDigit).toIntOrNull() ?: Int.MAX_VALUE) } }, label = { Text("Max Width") }, modifier = Modifier.weight(1f), singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
             }
             Spacer(Modifier.height(8.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = if (settings.minHeight > 0) settings.minHeight.toString() else "", onValueChange = { onFilterChange(settings.copy(minHeight = it.toIntOrNull() ?: 0)) }, label = { Text("Min Height") }, modifier = Modifier.weight(1f), singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
-                OutlinedTextField(value = if (settings.maxHeight < Int.MAX_VALUE) settings.maxHeight.toString() else "", onValueChange = { onFilterChange(settings.copy(maxHeight = it.toIntOrNull() ?: Int.MAX_VALUE)) }, label = { Text("Max Height") }, modifier = Modifier.weight(1f), singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
+                OutlinedTextField(value = if (settings.minHeight > 0) settings.minHeight.toString() else "", onValueChange = { v -> onFilterChange { it.copy(minHeight = v.filter(Char::isDigit).toIntOrNull() ?: 0) } }, label = { Text("Min Height") }, modifier = Modifier.weight(1f), singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
+                OutlinedTextField(value = if (settings.maxHeight < Int.MAX_VALUE) settings.maxHeight.toString() else "", onValueChange = { v -> onFilterChange { it.copy(maxHeight = v.filter(Char::isDigit).toIntOrNull() ?: Int.MAX_VALUE) } }, label = { Text("Max Height") }, modifier = Modifier.weight(1f), singleLine = true, keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
             }
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
             Text("Date Range", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedCard(onClick = { val c = java.util.Calendar.getInstance(); if (settings.fromDate > 0) c.timeInMillis = settings.fromDate; android.app.DatePickerDialog(context, { _, y, m, d -> val cal = java.util.Calendar.getInstance().apply { set(y, m, d, 0, 0, 0) }; onFilterChange(settings.copy(fromDate = cal.timeInMillis)) }, c.get(java.util.Calendar.YEAR), c.get(java.util.Calendar.MONTH), c.get(java.util.Calendar.DAY_OF_MONTH)).show() }, modifier = Modifier.weight(1f)) { Column(Modifier.padding(12.dp)) { Text("From Date", style = MaterialTheme.typography.labelSmall); Text(if (settings.fromDate > 0) formatDateShort(settings.fromDate) else "Any", style = MaterialTheme.typography.bodyMedium) } }
-                OutlinedCard(onClick = { val c = java.util.Calendar.getInstance(); if (settings.toDate < Long.MAX_VALUE) c.timeInMillis = settings.toDate; android.app.DatePickerDialog(context, { _, y, m, d -> val cal = java.util.Calendar.getInstance().apply { set(y, m, d, 23, 59, 59) }; onFilterChange(settings.copy(toDate = cal.timeInMillis)) }, c.get(java.util.Calendar.YEAR), c.get(java.util.Calendar.MONTH), c.get(java.util.Calendar.DAY_OF_MONTH)).show() }, modifier = Modifier.weight(1f)) { Column(Modifier.padding(12.dp)) { Text("To Date", style = MaterialTheme.typography.labelSmall); Text(if (settings.toDate < Long.MAX_VALUE) formatDateShort(settings.toDate) else "Any", style = MaterialTheme.typography.bodyMedium) } }
+                OutlinedCard(onClick = { val c = java.util.Calendar.getInstance(); if (settings.fromDate > 0) c.timeInMillis = settings.fromDate; android.app.DatePickerDialog(context, { _, y, m, d -> val cal = java.util.Calendar.getInstance().apply { set(y, m, d, 0, 0, 0) }; onFilterChange { it.copy(fromDate = cal.timeInMillis) } }, c.get(java.util.Calendar.YEAR), c.get(java.util.Calendar.MONTH), c.get(java.util.Calendar.DAY_OF_MONTH)).show() }, modifier = Modifier.weight(1f)) { Column(Modifier.padding(12.dp)) { Text("From Date", style = MaterialTheme.typography.labelSmall); Text(if (settings.fromDate > 0) formatDateShort(settings.fromDate) else "Any", style = MaterialTheme.typography.bodyMedium) } }
+                OutlinedCard(onClick = { val c = java.util.Calendar.getInstance(); if (settings.toDate < Long.MAX_VALUE) c.timeInMillis = settings.toDate; android.app.DatePickerDialog(context, { _, y, m, d -> val cal = java.util.Calendar.getInstance().apply { set(y, m, d, 23, 59, 59) }; onFilterChange { it.copy(toDate = cal.timeInMillis) } }, c.get(java.util.Calendar.YEAR), c.get(java.util.Calendar.MONTH), c.get(java.util.Calendar.DAY_OF_MONTH)).show() }, modifier = Modifier.weight(1f)) { Column(Modifier.padding(12.dp)) { Text("To Date", style = MaterialTheme.typography.labelSmall); Text(if (settings.toDate < Long.MAX_VALUE) formatDateShort(settings.toDate) else "Any", style = MaterialTheme.typography.bodyMedium) } }
             }
-            if (settings.fromDate > 0 || settings.toDate < Long.MAX_VALUE) { TextButton(onClick = { onFilterChange(settings.copy(fromDate = 0, toDate = Long.MAX_VALUE)) }) { Text("Clear Dates") } }
+            if (settings.fromDate > 0 || settings.toDate < Long.MAX_VALUE) { TextButton(onClick = { onFilterChange { it.copy(fromDate = 0, toDate = Long.MAX_VALUE) } }) { Text("Clear dates") } }
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
-            Text("File Type", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            val commonMimeTypes = listOf("image/jpeg", "image/png", "image/webp", "image/heif", "image/gif", "video/mp4", "video/webm")
+            Text("Photo type", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            val commonMimeTypes = listOf("image/jpeg", "image/png", "image/webp", "image/heif", "image/heic", "image/gif")
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 commonMimeTypes.forEach { mime ->
                     val isSelected = settings.mimeTypes.contains(mime)
-                    FilterChip(selected = isSelected, onClick = { onFilterChange(settings.copy(mimeTypes = if (isSelected) settings.mimeTypes - mime else settings.mimeTypes + mime)) }, label = { Text(mime.split("/").last().uppercase()) })
+                    FilterChip(selected = isSelected, onClick = { onFilterChange { it.copy(mimeTypes = if (mime in it.mimeTypes) it.mimeTypes - mime else it.mimeTypes + mime) } }, label = { Text(mime.split("/").last().uppercase()) })
                 }
             }
             Spacer(Modifier.height(16.dp))
-            Button(onClick = { onFilterChange(AppSettings().copy(viewMode = settings.viewMode, gridColumns = settings.gridColumns, sortOption = settings.sortOption)) }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.errorContainer, contentColor = MaterialTheme.colorScheme.onErrorContainer)) { Text("Reset All Filters") }
+            Button(onClick = { onFilterChange { it.withDefaultFilters() } }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.errorContainer, contentColor = MaterialTheme.colorScheme.onErrorContainer)) { Text("Reset all filters") }
         }
     }
 }
@@ -692,16 +734,30 @@ private fun FilterToggleRow(label: String, checked: Boolean, onToggle: (Boolean)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AlbumPickerSheet(albums: List<Album>, onDismiss: () -> Unit, onAlbumSelected: (Album) -> Unit) {
+private fun AlbumPickerSheet(title: String, albums: List<Album>, onDismiss: () -> Unit, onAlbumSelected: (String) -> Unit) {
+    var showNewAlbum by remember { mutableStateOf(false) }
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
         Column(Modifier.padding(bottom = 32.dp)) {
-            Text("Select Target Album", style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(16.dp).semantics { heading() })
+            Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(16.dp))
             LazyColumn {
+                item {
+                    ListItem(headlineContent = { Text("New album…") }, leadingContent = { Icon(Icons.Default.CreateNewFolder, null, Modifier.size(40.dp).padding(8.dp)) }, modifier = Modifier.clickable { showNewAlbum = true })
+                }
                 items(albums) { album ->
-                    ListItem(headlineContent = { Text(album.name) }, supportingContent = { Text("${album.photoCount} photos") }, leadingContent = { AsyncImage(model = album.coverUri, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.size(40.dp).clip(MaterialTheme.shapes.extraSmall)) }, modifier = Modifier.clickable { onAlbumSelected(album) })
+                    ListItem(headlineContent = { Text(album.name) }, supportingContent = { Text("${album.photoCount} photos") }, leadingContent = { AsyncImage(model = album.coverUri, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.size(40.dp).clip(MaterialTheme.shapes.extraSmall)) }, modifier = Modifier.clickable { onAlbumSelected(album.name) })
                 }
             }
         }
+    }
+    if (showNewAlbum) {
+        var name by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showNewAlbum = false },
+            title = { Text("New album") },
+            text = { OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Album name") }, singleLine = true, modifier = Modifier.fillMaxWidth()) },
+            confirmButton = { Button(onClick = { showNewAlbum = false; onAlbumSelected(name.trim()) }, enabled = name.isNotBlank()) { Text("Create") } },
+            dismissButton = { TextButton(onClick = { showNewAlbum = false }) { Text("Cancel") } }
+        )
     }
 }
 
@@ -710,36 +766,36 @@ private fun AlbumPickerSheet(albums: List<Album>, onDismiss: () -> Unit, onAlbum
 fun NewPhotoBottomSheet(onDismiss: () -> Unit, onTakePhoto: () -> Unit, onUploadPhoto: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
         Column(Modifier.padding(bottom = 32.dp)) {
-            ListItem(headlineContent = { Text("Take Photo") }, leadingContent = { Icon(Icons.Default.PhotoCamera, null) }, modifier = Modifier.clickable { onTakePhoto() })
-            ListItem(headlineContent = { Text("Upload Photo") }, leadingContent = { Icon(Icons.Default.FileUpload, null) }, modifier = Modifier.clickable { onUploadPhoto() })
+            ListItem(headlineContent = { Text("Take photo") }, leadingContent = { Icon(Icons.Default.PhotoCamera, null) }, modifier = Modifier.clickable { onTakePhoto() })
+            ListItem(headlineContent = { Text("Open a photo") }, leadingContent = { Icon(Icons.Default.FileOpen, null) }, modifier = Modifier.clickable { onUploadPhoto() })
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PhotoActionsSheet(photo: Photo, onDismiss: () -> Unit, onPhotoClick: () -> Unit, onGenerate: () -> Unit, onAsk: () -> Unit, onRecognizeText: () -> Unit, onDelete: () -> Unit, onSelect: () -> Unit, context: Context, settings: AppSettings?) {
+private fun PhotoActionsSheet(onDismiss: () -> Unit, onPhotoClick: () -> Unit, onGenerate: () -> Unit, onAsk: () -> Unit, onShare: () -> Unit, onRecognizeText: () -> Unit, onDelete: () -> Unit, onSelect: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
         Column(Modifier.padding(bottom = 32.dp)) {
-            MoreMenuItem(Icons.Default.OpenInFull, "Open Photo") { onPhotoClick() }
+            MoreMenuItem(Icons.Default.OpenInFull, "Open") { onPhotoClick() }
             MoreMenuItem(Icons.Default.CheckCircle, "Select") { onSelect(); onDismiss() }
-            MoreMenuItem(Icons.Default.Share, "Send") { sharePhoto(context, photo.uri, settings); onDismiss() }
+            MoreMenuItem(Icons.Default.Share, "Share") { onShare(); onDismiss() }
             HorizontalDivider(Modifier.padding(vertical = 8.dp), thickness = 0.5.dp)
-            MoreMenuItem(Icons.Default.AutoAwesome, "Generate Description") { onGenerate(); onDismiss() }
-            MoreMenuItem(Icons.Default.TextFields, "Recognise Text") { onRecognizeText(); onDismiss() }
+            MoreMenuItem(Icons.Default.AutoAwesome, "Describe with AI") { onGenerate(); onDismiss() }
+            MoreMenuItem(Icons.Default.TextFields, "Recognize text") { onRecognizeText(); onDismiss() }
             MoreMenuItem(Icons.Default.QuestionAnswer, "Ask about this photo") { onAsk(); onDismiss() }
             HorizontalDivider(Modifier.padding(vertical = 8.dp), thickness = 0.5.dp)
-            ListItem(headlineContent = { Text("Delete Photo", color = MaterialTheme.colorScheme.error) }, leadingContent = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) }, modifier = Modifier.clickable { onDelete(); onDismiss() })
+            ListItem(headlineContent = { Text("Delete", color = MaterialTheme.colorScheme.error) }, leadingContent = { Icon(Icons.Default.Delete, null, tint = MaterialTheme.colorScheme.error) }, modifier = Modifier.clickable { onDelete(); onDismiss() })
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun OcrBottomSheet(text: String?, isLoading: Boolean, onDismiss: () -> Unit, context: Context, settings: AppSettings, viewModel: HomeViewModel) {
+private fun OcrBottomSheet(text: String?, isLoading: Boolean, onDismiss: () -> Unit, context: Context) {
     ModalBottomSheet(onDismissRequest = onDismiss, dragHandle = null) {
         Column(Modifier.fillMaxWidth().padding(16.dp).padding(bottom = 32.dp)) {
-            Text("Recognised Text", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, modifier = Modifier.semantics { heading() })
+            Text("Recognized text", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(16.dp))
             if (isLoading && text == null) CircularProgressIndicator(Modifier.align(Alignment.CenterHorizontally))
             else {
@@ -748,12 +804,9 @@ private fun OcrBottomSheet(text: String?, isLoading: Boolean, onDismiss: () -> U
                     val elements = remember(displayText) { parseMarkdown(displayText) }
                     MarkdownBody(elements = elements)
                 }
-                if (!isLoading && displayText.isNotBlank()) {
-                    com.photolens.ui.components.ReaderComponent(text = displayText, settings = settings, ttsManager = viewModel.ttsManager, onOpenSettings = {}, modifier = Modifier.padding(top = 8.dp))
-                }
                 Spacer(Modifier.height(16.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("OCR Text", displayText)) }, modifier = Modifier.weight(1f)) { Icon(Icons.Default.ContentCopy, null); Spacer(Modifier.width(8.dp)); Text("Copy") }
+                    Button(onClick = { (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Recognized text", displayText)); Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show() }, modifier = Modifier.weight(1f)) { Icon(Icons.Default.ContentCopy, null); Spacer(Modifier.width(8.dp)); Text("Copy") }
                     Button(onClick = { shareText(context, displayText) }, modifier = Modifier.weight(1f)) { Icon(Icons.Default.Share, null); Spacer(Modifier.width(8.dp)); Text("Share") }
                 }
             }
@@ -763,14 +816,20 @@ private fun OcrBottomSheet(text: String?, isLoading: Boolean, onDismiss: () -> U
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SecurityProgressBottomSheet(label: String, progress: Float) {
-    ModalBottomSheet(onDismissRequest = {}, dragHandle = null) {
+private fun BusySheet(label: String, progress: Float?) {
+    ModalBottomSheet(
+        onDismissRequest = {},
+        dragHandle = null,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true, confirmValueChange = { false })
+    ) {
         Column(Modifier.fillMaxWidth().padding(24.dp).padding(bottom = 32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(label, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(16.dp))
-            LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape))
-            Spacer(Modifier.height(8.dp))
-            Text("${(progress * 100).toInt()}%", style = MaterialTheme.typography.labelMedium)
+            if (progress != null) {
+                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape))
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(8.dp).clip(CircleShape))
+            }
         }
     }
 }

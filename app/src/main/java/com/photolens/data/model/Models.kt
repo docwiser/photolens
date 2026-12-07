@@ -8,13 +8,13 @@ data class Photo(
     val originalUri: Uri? = null,
     val displayName: String,
     val dateTaken: Long,
-    val latitude: Double? = null,
-    val longitude: Double? = null,
     val width: Int = 0,
     val height: Int = 0,
+    val size: Long = 0L,
     val rotation: Float = 0f,
     val mimeType: String = "",
     val bucketName: String = "",
+    val relativePath: String? = null,
     val description: String? = null,
     val thoughts: String? = null,
     val descriptionState: DescriptionState = DescriptionState.NOT_GENERATED,
@@ -23,7 +23,9 @@ data class Photo(
     val error: String? = null,
     val isFavorite: Boolean = false,
     val isSecure: Boolean = false
-)
+) {
+    val isVideo: Boolean get() = mimeType.startsWith("video/")
+}
 
 enum class DescriptionState { NOT_GENERATED, GENERATING, GENERATED, ERROR }
 
@@ -37,7 +39,6 @@ data class Album(
 
 enum class ViewMode { GRID, LIST }
 enum class Backend { CPU, GPU }
-enum class ResponseMode { FAST, REASONING }
 enum class ResponseLength { BRIEF, BALANCED, DETAILED, EXTREMELY_DETAILED }
 enum class AppTheme { SYSTEM, LIGHT, DARK, AMOLED }
 enum class AccentColor { BLUE, GREEN, PURPLE, ORANGE, RED, DYNAMIC }
@@ -49,7 +50,6 @@ enum class SortOption {
     FILE_SIZE_DESC, FILE_SIZE_ASC
 }
 enum class EncryptionMode { BIOMETRIC, CUSTOM }
-enum class ReadMode { CHARACTERS, WORDS, SENTENCES, PARAGRAPHS, LINES }
 
 data class AppSettings(
     // Gallery
@@ -63,8 +63,6 @@ data class AppSettings(
     val startupScreen: StartupScreen = StartupScreen.GALLERY,
     val keepScreenAwake: Boolean = false,
     val sortOption: SortOption = SortOption.DATE_TAKEN_DESC,
-    val groupSimilar: Boolean = false,
-    val stackBurst: Boolean = true,
     val showScreenshots: Boolean = true,
     val showHiddenFiles: Boolean = false,
     val showRawPhotos: Boolean = true,
@@ -84,8 +82,6 @@ data class AppSettings(
     // AI
     val aiBackend: Backend = Backend.GPU,
     val currentModelId: String = "gemma-4-e2b",
-    val responseMode: ResponseMode = ResponseMode.FAST,
-    val thinkingBudget: Int = 0,
     val responseLanguage: String = "en",
     val responseLength: ResponseLength = ResponseLength.BALANCED,
     val provideTechnicalDetails: Boolean = true,
@@ -112,30 +108,27 @@ data class AppSettings(
     val enableSecureCollections: Boolean = true,
     val showSecureCollectionsInList: Boolean = true,
     val encryptionMode: EncryptionMode = EncryptionMode.BIOMETRIC,
-    // FIX: Plaintext customPassword replaced with hash + salt.
-    // The raw password string is NEVER stored in AppSettings or DataStore.
-    // SettingsViewModel.setCustomPassword(plaintext) calls PasswordHasher.hash()
-    // and stores only the derived values here.
+    // The raw vault password is never stored: only a PBKDF2 hash, its salt and iteration count.
     val customPasswordHash: String? = null,
     val customPasswordSalt: String? = null,
-
-    // TTS
-    val ttsEngine: String? = null,
-    val ttsLanguage: String = "en-US",
-    val ttsPitch: Float = 1.0f,
-    val ttsRate: Float = 1.0f,
-    val ttsVoice: String? = null,
-
-    // Reader
-    val readMode: ReadMode = ReadMode.LINES,
-    val autoplayOnLoad: Boolean = true,
-    val stopOnBackground: Boolean = true,
-    val charChunkSize: Int = 1,
+    val customPasswordIterations: Int? = null,
 
     val hasRequestedPermissions: Boolean = false
 ) {
     /** True if a vault password has been set. */
     val hasCustomPassword: Boolean get() = customPasswordHash != null && customPasswordSalt != null
+
+    /** Resets only the gallery filter fields, leaving every other preference untouched. */
+    fun withDefaultFilters(): AppSettings {
+        val d = AppSettings()
+        return copy(
+            showScreenshots = d.showScreenshots, showHiddenFiles = d.showHiddenFiles,
+            showRawPhotos = d.showRawPhotos, showVideos = d.showVideos,
+            minWidth = d.minWidth, maxWidth = d.maxWidth, minHeight = d.minHeight, maxHeight = d.maxHeight,
+            fromDate = d.fromDate, toDate = d.toDate, minSize = d.minSize, maxSize = d.maxSize,
+            mimeTypes = d.mimeTypes
+        )
+    }
 }
 
 enum class ModelDownloadStatus { NOT_DOWNLOADED, DOWNLOADING, DOWNLOADED, ERROR }
@@ -164,5 +157,6 @@ data class ModelStatus(
     val totalBytes: Long = 0L,
     val downloadSpeedBps: Long = 0L,
     val estimatedSecondsRemaining: Long = 0L,
+    val isVerifying: Boolean = false,
     val errorMessage: String? = null
 )

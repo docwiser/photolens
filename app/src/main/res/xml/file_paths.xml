@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Only dedicated cache sub-folders are shareable. The vault, database and
+     models are never reachable through the FileProvider. -->
 <paths>
-    <files-path name="model_files" path="." />
-    <cache-path name="cache_files" path="." />
+    <cache-path name="share" path="share/" />
+    <cache-path name="camera" path="camera/" />
 </paths>

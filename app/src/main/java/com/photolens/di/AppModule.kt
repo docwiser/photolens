@@ -21,7 +21,10 @@ object AppModule {
     @Singleton
     fun provideDatabase(@ApplicationContext context: Context): PhotoLensDatabase =
         Room.databaseBuilder(context, PhotoLensDatabase::class.java, "photolens.db")
-            .fallbackToDestructiveMigration()
+            // Real migrations from v9 on. Versions before 9 never shipped a migration path and
+            // were already wiped on upgrade by the previous build, so keep that behaviour only for them.
+            .addMigrations(PhotoLensDatabase.MIGRATION_9_10)
+            .fallbackToDestructiveMigrationFrom(true, 1, 2, 3, 4, 5, 6, 7, 8)
             .build()
 
     @Provides
@@ -34,7 +37,7 @@ object AppModule {
     fun provideOkHttpClient(): OkHttpClient =
         OkHttpClient.Builder()
             .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.SECONDS) // Streaming download - no timeout
+            .readTimeout(60, TimeUnit.SECONDS) // per-read timeout; detects stalled downloads
             .writeTimeout(30, TimeUnit.SECONDS)
             .build()
 }

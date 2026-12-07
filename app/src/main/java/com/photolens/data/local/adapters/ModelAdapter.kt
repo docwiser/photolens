@@ -3,20 +3,16 @@ package com.photolens.data.local.adapters
 import com.google.ai.edge.litertlm.*
 
 /**
- * Interface for model-specific adaptations in LiteRT-LM.
+ * Model-specific prompt formatting for LiteRT-LM.
  */
 interface ModelAdapter {
     fun getSystemInstruction(): String
 
-    /**
-     * Builds the content list for photo analysis, allowing for model-specific interleaving.
-     */
+    /** Content for a single-image analysis prompt. */
     fun buildAnalysisContent(imagePath: String, basePrompt: String): List<Content>
 
-    /**
-     * Builds the content list for interactive chat.
-     */
-    fun buildAskContent(imagePath: String, userPrompt: String): List<Content>
+    /** Content for a chat turn: any images not yet seen in this conversation, then the question. */
+    fun buildAskContent(imagePaths: List<String>, userPrompt: String): List<Content>
 
     fun createConversationConfig(
         samplerConfig: SamplerConfig,
@@ -24,5 +20,9 @@ interface ModelAdapter {
         tools: List<ToolProvider>? = null
     ): ConversationConfig
 
-    fun processResponse(modelText: String, toolCalls: List<ToolCall>?): String
+    /**
+     * Normalises a classification response into JSON with at least a `categories` array.
+     * [toolArgs] are the arguments the model passed to the classification tool, if any.
+     */
+    fun processResponse(modelText: String, toolArgs: Map<*, *>?): String
 }

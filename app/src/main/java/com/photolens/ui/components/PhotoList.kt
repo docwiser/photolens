@@ -14,16 +14,21 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -34,7 +39,7 @@ import com.photolens.data.model.DescriptionState
 import com.photolens.data.model.Photo
 import com.photolens.data.model.ViewMode
 import com.photolens.util.formatDateShort
-import com.photolens.util.buildPhotoContentDescription
+import com.photolens.util.photoLabel
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -47,8 +52,16 @@ fun PhotoList(
     selectedPhotoIds: Set<Long>,
     onPhotoClick: (Long) -> Unit,
     onPhotoLongClick: (Photo) -> Unit,
-    onVisibleChanged: (List<Long>) -> Unit
+    onVisibleChanged: (List<Long>) -> Unit,
+    onActiveChanged: (Boolean) -> Unit = {}
 ) {
+    // Auto-describe works only for the gallery the user is looking at: it pauses when this screen is
+    // covered (photo, chat, settings) or leaves composition (tab switch), and resumes on return.
+    LifecycleResumeEffect(Unit) {
+        onActiveChanged(true)
+        onPauseOrDispose { onActiveChanged(false) }
+    }
+
     if (photos.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Text("No photos found", style = MaterialTheme.typography.bodyLarge)
@@ -56,7 +69,11 @@ fun PhotoList(
         return
     }
 
-    val groupedPhotos = remember(photos) { photos.groupBy { formatDateShort(it.dateTaken) } }
+    // Date grouping of a large library is done off the main thread; the previous grouping stays on
+    // screen until the new one is ready (only the very first grouping runs inline).
+    val groupedPhotos by produceState(initialValue = remember { groupByDate(photos) }, photos) {
+        value = withContext(Dispatchers.Default) { groupByDate(photos) }
+    }
 
     if (viewMode == ViewMode.GRID) {
         val gridState = rememberLazyGridState()
@@ -117,7 +134,7 @@ fun PhotoList(
 private fun DateHeader(date: String, isSticky: Boolean = false) {
     Surface(
         color = if (isSticky) MaterialTheme.colorScheme.surface.copy(alpha = 0.95f) else Color.Transparent,
-        modifier = Modifier.fillMaxWidth().semantics { heading() }
+        modifier = Modifier.fillMaxWidth()
     ) {
         Text(
             text = date,
@@ -145,7 +162,7 @@ private fun GridPhotoItem(
             .padding(1.dp)
             .clip(MaterialTheme.shapes.small)
             .semantics {
-                contentDescription = buildPhotoContentDescription(photo)
+                contentDescription = photoLabel(photo)
                 selected = isSelected
             }
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
@@ -156,6 +173,26 @@ private fun GridPhotoItem(
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize().alpha(if (isSelected) 0.7f else 1.0f)
         )
+        if (showDescription && !photo.description.isNullOrBlank()) {
+            Text(
+                text = photo.description,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.7f))))
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            )
+        }
+        if (photo.isVideo) {
+            Icon(Icons.Default.PlayCircle, contentDescription = null, tint = Color.White, modifier = Modifier.align(Alignment.TopStart).padding(4.dp).size(20.dp))
+        }
+        if (photo.isSecure) {
+            Icon(Icons.Default.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp).size(16.dp))
+        }
         if (isSelected) {
             Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.3f))) {
                 Icon(Icons.Default.CheckCircle, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.align(Alignment.TopEnd).padding(4.dp))
@@ -182,7 +219,7 @@ private fun ListPhotoItem(
         modifier = Modifier
             .fillMaxWidth()
             .semantics {
-                contentDescription = buildPhotoContentDescription(photo)
+                contentDescription = photoLabel(photo)
                 selected = isSelected
             }
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
@@ -191,7 +228,10 @@ private fun ListPhotoItem(
             AsyncImage(model = photo.uri, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.size(72.dp).clip(MaterialTheme.shapes.small))
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text(text = formatDateShort(photo.dateTaken), style = MaterialTheme.typography.labelMedium)
+                Text(text = photo.displayName.ifBlank { formatDateShort(photo.dateTaken) }, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (photo.descriptionState == DescriptionState.GENERATING) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 4.dp))
+                }
                 if (showDescription && photo.description != null) {
                     Text(text = photo.description, style = MaterialTheme.typography.bodySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 }
@@ -199,3 +239,5 @@ private fun ListPhotoItem(
         }
     }
 }
+
+private fun groupByDate(photos: List<Photo>): Map<String, List<Photo>> = photos.groupBy { formatDateShort(it.dateTaken) }

@@ -1,25 +1,32 @@
 package com.photolens.data.local
 
 import android.content.Context
+import android.util.Log
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
-import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import com.photolens.data.model.*
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import java.io.IOException
 import javax.inject.Inject
 import javax.inject.Singleton
 
 val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
     name = "photolens_settings",
     corruptionHandler = ReplaceFileCorruptionHandler {
-        it.printStackTrace()
+        Log.e("SettingsDataStore", "Settings file corrupted, resetting", it)
         emptyPreferences()
     }
 )
+
+/** Parses a stored enum name, falling back to [default] if the value is unknown (e.g. renamed). */
+internal inline fun <reified T : Enum<T>> safeEnum(raw: String?, default: T): T =
+    raw?.let { name -> enumValues<T>().firstOrNull { it.name == name } } ?: default
 
 @Singleton
 class SettingsDataStore @Inject constructor(
@@ -37,8 +44,6 @@ class SettingsDataStore @Inject constructor(
         val STARTUP_SCREEN = stringPreferencesKey("startup_screen")
         val KEEP_SCREEN_AWAKE = booleanPreferencesKey("keep_screen_awake")
         val SORT_OPTION = stringPreferencesKey("sort_option")
-        val GROUP_SIMILAR = booleanPreferencesKey("group_similar")
-        val STACK_BURST = booleanPreferencesKey("stack_burst")
         val SHOW_SCREENSHOTS = booleanPreferencesKey("show_screenshots")
         val SHOW_HIDDEN_FILES = booleanPreferencesKey("show_hidden_files")
         val SHOW_RAW_PHOTOS = booleanPreferencesKey("show_raw_photos")
@@ -58,8 +63,6 @@ class SettingsDataStore @Inject constructor(
         // AI
         val AI_BACKEND = stringPreferencesKey("ai_backend")
         val CURRENT_MODEL_ID = stringPreferencesKey("current_model_id")
-        val RESPONSE_MODE = stringPreferencesKey("response_mode")
-        val THINKING_BUDGET = intPreferencesKey("thinking_budget")
         val RESPONSE_LANGUAGE = stringPreferencesKey("response_language")
         val RESPONSE_LENGTH = stringPreferencesKey("response_length")
         val ENABLE_STREAMING = booleanPreferencesKey("enable_streaming")
@@ -86,193 +89,170 @@ class SettingsDataStore @Inject constructor(
         val ENABLE_SECURE_COLLECTIONS = booleanPreferencesKey("enable_secure_collections")
         val SHOW_SECURE_COLLECTIONS_IN_LIST = booleanPreferencesKey("show_secure_collections_in_list")
         val ENCRYPTION_MODE = stringPreferencesKey("encryption_mode")
-        // FIX: Plaintext password replaced with separate hash + salt keys.
-        // The raw password is NEVER written to disk. PasswordHasher.hash() is called
-        // before updateSettings() so AppSettings.customPasswordHash/Salt hold the
-        // derived values, not the original string.
         val CUSTOM_PASSWORD_HASH = stringPreferencesKey("custom_password_hash")
         val CUSTOM_PASSWORD_SALT = stringPreferencesKey("custom_password_salt")
-
-        // TTS
-        val TTS_ENGINE = stringPreferencesKey("tts_engine")
-        val TTS_LANGUAGE = stringPreferencesKey("tts_language")
-        val TTS_PITCH = floatPreferencesKey("tts_pitch")
-        val TTS_RATE = floatPreferencesKey("tts_rate")
-        val TTS_VOICE = stringPreferencesKey("tts_voice")
-
-        // Reader
-        val READ_MODE = stringPreferencesKey("read_mode")
-        val AUTOPLAY_ON_LOAD = booleanPreferencesKey("autoplay_on_load")
-        val STOP_ON_BACKGROUND = booleanPreferencesKey("stop_on_background")
-        val CHAR_CHUNK_SIZE = intPreferencesKey("char_chunk_size")
+        val CUSTOM_PASSWORD_ITERATIONS = intPreferencesKey("custom_password_iterations")
 
         val PERMISSION_REQUESTED = booleanPreferencesKey("permission_requested")
         val ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+
+        /** Keys of features that no longer exist; removed on the next write. */
+        val LEGACY = listOf(
+            "group_similar", "stack_burst", "response_mode", "thinking_budget",
+            "tts_engine", "tts_language", "tts_pitch", "tts_rate", "tts_voice",
+            "read_mode", "autoplay_on_load", "stop_on_background", "char_chunk_size"
+        )
     }
 
-    val onboardingCompleted: Flow<Boolean> = context.dataStore.data
-        .catch { emit(emptyPreferences()) }
+    private val data: Flow<Preferences> = context.dataStore.data
+        .catch { e -> if (e is IOException) emit(emptyPreferences()) else throw e }
+
+    val onboardingCompleted: Flow<Boolean> = data
         .map { prefs -> prefs[Keys.ONBOARDING_COMPLETED] ?: false }
+        .distinctUntilChanged()
 
     suspend fun markOnboardingCompleted() {
         context.dataStore.edit { prefs -> prefs[Keys.ONBOARDING_COMPLETED] = true }
     }
 
-    val settings: Flow<AppSettings> = context.dataStore.data
-        .catch { emit(emptyPreferences()) }
-        .map { prefs ->
-            AppSettings(
-                viewMode = ViewMode.valueOf(prefs[Keys.VIEW_MODE] ?: ViewMode.GRID.name),
-                gridColumns = prefs[Keys.GRID_COLUMNS] ?: 3,
-                showDescriptionInGallery = prefs[Keys.SHOW_DESCRIPTION_IN_GALLERY] ?: true,
-                autoRefreshCollections = prefs[Keys.AUTO_REFRESH_COLLECTIONS] ?: true,
-                convertHeifToJpeg = prefs[Keys.CONVERT_HEIF_TO_JPEG] ?: true,
-                theme = AppTheme.valueOf(prefs[Keys.THEME] ?: AppTheme.SYSTEM.name),
-                accentColor = AccentColor.valueOf(prefs[Keys.ACCENT_COLOR] ?: AccentColor.DYNAMIC.name),
-                startupScreen = StartupScreen.valueOf(prefs[Keys.STARTUP_SCREEN] ?: StartupScreen.GALLERY.name),
-                keepScreenAwake = prefs[Keys.KEEP_SCREEN_AWAKE] ?: false,
-                sortOption = SortOption.valueOf(prefs[Keys.SORT_OPTION] ?: SortOption.DATE_TAKEN_DESC.name),
-                groupSimilar = prefs[Keys.GROUP_SIMILAR] ?: false,
-                stackBurst = prefs[Keys.STACK_BURST] ?: true,
-                showScreenshots = prefs[Keys.SHOW_SCREENSHOTS] ?: true,
-                showHiddenFiles = prefs[Keys.SHOW_HIDDEN_FILES] ?: false,
-                showRawPhotos = prefs[Keys.SHOW_RAW_PHOTOS] ?: true,
-                showVideos = prefs[Keys.SHOW_VIDEOS] ?: true,
+    val settings: Flow<AppSettings> = data.map { it.toAppSettings() }.distinctUntilChanged()
 
-                minWidth = prefs[Keys.MIN_WIDTH] ?: 0,
-                maxWidth = prefs[Keys.MAX_WIDTH] ?: Int.MAX_VALUE,
-                minHeight = prefs[Keys.MIN_HEIGHT] ?: 0,
-                maxHeight = prefs[Keys.MAX_HEIGHT] ?: Int.MAX_VALUE,
-                fromDate = prefs[Keys.FROM_DATE] ?: 0L,
-                toDate = prefs[Keys.TO_DATE] ?: Long.MAX_VALUE,
-                minSize = prefs[Keys.MIN_SIZE] ?: 0L,
-                maxSize = prefs[Keys.MAX_SIZE] ?: Long.MAX_VALUE,
-                mimeTypes = prefs[Keys.MIME_TYPES] ?: emptySet(),
-
-                aiBackend = Backend.valueOf(prefs[Keys.AI_BACKEND] ?: Backend.GPU.name),
-                currentModelId = prefs[Keys.CURRENT_MODEL_ID] ?: "gemma-4-e2b",
-                responseMode = ResponseMode.valueOf(prefs[Keys.RESPONSE_MODE] ?: ResponseMode.FAST.name),
-                thinkingBudget = prefs[Keys.THINKING_BUDGET] ?: 0,
-                responseLanguage = prefs[Keys.RESPONSE_LANGUAGE] ?: "en",
-                responseLength = ResponseLength.valueOf(prefs[Keys.RESPONSE_LENGTH] ?: ResponseLength.BALANCED.name),
-                enableStreaming = prefs[Keys.ENABLE_STREAMING] ?: true,
-                autoGenerateDescriptions = prefs[Keys.AUTO_GENERATE_DESCRIPTIONS] ?: false,
-                autoRunClassifier = prefs[Keys.AUTO_RUN_CLASSIFIER] ?: false,
-                temperature = prefs[Keys.TEMPERATURE] ?: 0.8f,
-                topP = prefs[Keys.TOP_P] ?: 0.95f,
-                topK = prefs[Keys.TOP_K] ?: 10,
-                provideTechnicalDetails = prefs[Keys.PROVIDE_TECHNICAL_DETAILS] ?: true,
-
-                playLoopDuringGeneration = prefs[Keys.PLAY_LOOP_DURING_GENERATION] ?: true,
-                playSoundOnGenerated = prefs[Keys.PLAY_SOUND_ON_GENERATED] ?: true,
-                playSoundOnReply = prefs[Keys.PLAY_SOUND_ON_REPLY] ?: true,
-                playSoundOnDelete = prefs[Keys.PLAY_SOUND_ON_DELETE] ?: true,
-                enableHapticFeedback = prefs[Keys.ENABLE_HAPTIC_FEEDBACK] ?: false,
-                hapticSensitivity = prefs[Keys.HAPTIC_SENSITIVITY] ?: 0.5f,
-
-                removeLocationOnShare = prefs[Keys.REMOVE_LOCATION_ON_SHARE] ?: false,
-                removeMetadataOnShare = prefs[Keys.REMOVE_METADATA_ON_SHARE] ?: false,
-
-                enableSecureCollections = prefs[Keys.ENABLE_SECURE_COLLECTIONS] ?: true,
-                showSecureCollectionsInList = prefs[Keys.SHOW_SECURE_COLLECTIONS_IN_LIST] ?: true,
-                encryptionMode = EncryptionMode.valueOf(prefs[Keys.ENCRYPTION_MODE] ?: EncryptionMode.BIOMETRIC.name),
-                // FIX: Read hash and salt, never the plaintext password.
-                customPasswordHash = prefs[Keys.CUSTOM_PASSWORD_HASH],
-                customPasswordSalt = prefs[Keys.CUSTOM_PASSWORD_SALT],
-
-                ttsEngine = prefs[Keys.TTS_ENGINE],
-                ttsLanguage = prefs[Keys.TTS_LANGUAGE] ?: "en-US",
-                ttsPitch = prefs[Keys.TTS_PITCH] ?: 1.0f,
-                ttsRate = prefs[Keys.TTS_RATE] ?: 1.0f,
-                ttsVoice = prefs[Keys.TTS_VOICE],
-
-                readMode = ReadMode.valueOf(prefs[Keys.READ_MODE] ?: ReadMode.LINES.name),
-                autoplayOnLoad = prefs[Keys.AUTOPLAY_ON_LOAD] ?: true,
-                stopOnBackground = prefs[Keys.STOP_ON_BACKGROUND] ?: true,
-                charChunkSize = prefs[Keys.CHAR_CHUNK_SIZE] ?: 1,
-
-                hasRequestedPermissions = prefs[Keys.PERMISSION_REQUESTED] ?: false
-            )
-        }
-
-    suspend fun updateSettings(settings: AppSettings) {
+    /**
+     * Atomically applies [transform] to the *current* stored settings. Callers never write a
+     * whole stale snapshot, so concurrent changes from different screens are not lost.
+     */
+    suspend fun updateSettings(transform: (AppSettings) -> AppSettings) {
         context.dataStore.edit { prefs ->
-            prefs[Keys.VIEW_MODE] = settings.viewMode.name
-            prefs[Keys.GRID_COLUMNS] = settings.gridColumns
-            prefs[Keys.SHOW_DESCRIPTION_IN_GALLERY] = settings.showDescriptionInGallery
-            prefs[Keys.AUTO_REFRESH_COLLECTIONS] = settings.autoRefreshCollections
-            prefs[Keys.CONVERT_HEIF_TO_JPEG] = settings.convertHeifToJpeg
-            prefs[Keys.THEME] = settings.theme.name
-            prefs[Keys.ACCENT_COLOR] = settings.accentColor.name
-            prefs[Keys.STARTUP_SCREEN] = settings.startupScreen.name
-            prefs[Keys.KEEP_SCREEN_AWAKE] = settings.keepScreenAwake
-            prefs[Keys.SORT_OPTION] = settings.sortOption.name
-            prefs[Keys.GROUP_SIMILAR] = settings.groupSimilar
-            prefs[Keys.STACK_BURST] = settings.stackBurst
-            prefs[Keys.SHOW_SCREENSHOTS] = settings.showScreenshots
-            prefs[Keys.SHOW_HIDDEN_FILES] = settings.showHiddenFiles
-            prefs[Keys.SHOW_RAW_PHOTOS] = settings.showRawPhotos
-            prefs[Keys.SHOW_VIDEOS] = settings.showVideos
-
-            prefs[Keys.MIN_WIDTH] = settings.minWidth
-            prefs[Keys.MAX_WIDTH] = settings.maxWidth
-            prefs[Keys.MIN_HEIGHT] = settings.minHeight
-            prefs[Keys.MAX_HEIGHT] = settings.maxHeight
-            prefs[Keys.FROM_DATE] = settings.fromDate
-            prefs[Keys.TO_DATE] = settings.toDate
-            prefs[Keys.MIN_SIZE] = settings.minSize
-            prefs[Keys.MAX_SIZE] = settings.maxSize
-            prefs[Keys.MIME_TYPES] = settings.mimeTypes
-
-            prefs[Keys.AI_BACKEND] = settings.aiBackend.name
-            prefs[Keys.CURRENT_MODEL_ID] = settings.currentModelId
-            prefs[Keys.RESPONSE_MODE] = settings.responseMode.name
-            prefs[Keys.THINKING_BUDGET] = settings.thinkingBudget
-            prefs[Keys.RESPONSE_LANGUAGE] = settings.responseLanguage
-            prefs[Keys.RESPONSE_LENGTH] = settings.responseLength.name
-            prefs[Keys.ENABLE_STREAMING] = settings.enableStreaming
-            prefs[Keys.AUTO_GENERATE_DESCRIPTIONS] = settings.autoGenerateDescriptions
-            prefs[Keys.AUTO_RUN_CLASSIFIER] = settings.autoRunClassifier
-            prefs[Keys.TEMPERATURE] = settings.temperature
-            prefs[Keys.TOP_P] = settings.topP
-            prefs[Keys.TOP_K] = settings.topK
-            prefs[Keys.PROVIDE_TECHNICAL_DETAILS] = settings.provideTechnicalDetails
-
-            prefs[Keys.PLAY_LOOP_DURING_GENERATION] = settings.playLoopDuringGeneration
-            prefs[Keys.PLAY_SOUND_ON_GENERATED] = settings.playSoundOnGenerated
-            prefs[Keys.PLAY_SOUND_ON_REPLY] = settings.playSoundOnReply
-            prefs[Keys.PLAY_SOUND_ON_DELETE] = settings.playSoundOnDelete
-            prefs[Keys.ENABLE_HAPTIC_FEEDBACK] = settings.enableHapticFeedback
-            prefs[Keys.HAPTIC_SENSITIVITY] = settings.hapticSensitivity
-
-            prefs[Keys.REMOVE_LOCATION_ON_SHARE] = settings.removeLocationOnShare
-            prefs[Keys.REMOVE_METADATA_ON_SHARE] = settings.removeMetadataOnShare
-
-            prefs[Keys.ENABLE_SECURE_COLLECTIONS] = settings.enableSecureCollections
-            prefs[Keys.SHOW_SECURE_COLLECTIONS_IN_LIST] = settings.showSecureCollectionsInList
-            prefs[Keys.ENCRYPTION_MODE] = settings.encryptionMode.name
-            // FIX: Store hash and salt only — never the plaintext password.
-            settings.customPasswordHash?.let { prefs[Keys.CUSTOM_PASSWORD_HASH] = it }
-                ?: prefs.remove(Keys.CUSTOM_PASSWORD_HASH)
-            settings.customPasswordSalt?.let { prefs[Keys.CUSTOM_PASSWORD_SALT] = it }
-                ?: prefs.remove(Keys.CUSTOM_PASSWORD_SALT)
-
-            settings.ttsEngine?.let { prefs[Keys.TTS_ENGINE] = it } ?: prefs.remove(Keys.TTS_ENGINE)
-            prefs[Keys.TTS_LANGUAGE] = settings.ttsLanguage
-            prefs[Keys.TTS_PITCH] = settings.ttsPitch
-            prefs[Keys.TTS_RATE] = settings.ttsRate
-            settings.ttsVoice?.let { prefs[Keys.TTS_VOICE] = it } ?: prefs.remove(Keys.TTS_VOICE)
-
-            prefs[Keys.READ_MODE] = settings.readMode.name
-            prefs[Keys.AUTOPLAY_ON_LOAD] = settings.autoplayOnLoad
-            prefs[Keys.STOP_ON_BACKGROUND] = settings.stopOnBackground
-            prefs[Keys.CHAR_CHUNK_SIZE] = settings.charChunkSize
-
-            prefs[Keys.PERMISSION_REQUESTED] = settings.hasRequestedPermissions
+            val updated = transform(prefs.toAppSettings())
+            prefs.write(updated)
+            Keys.LEGACY.forEach { name ->
+                prefs.asMap().keys.filter { it.name == name }.forEach { key -> prefs.remove(key) }
+            }
         }
     }
 
     suspend fun markPermissionRequested() {
         context.dataStore.edit { prefs -> prefs[Keys.PERMISSION_REQUESTED] = true }
+    }
+
+    private fun Preferences.toAppSettings(): AppSettings {
+        val prefs = this
+        val d = AppSettings()
+        return AppSettings(
+            viewMode = safeEnum(prefs[Keys.VIEW_MODE], d.viewMode),
+            gridColumns = (prefs[Keys.GRID_COLUMNS] ?: d.gridColumns).coerceIn(2, 6),
+            showDescriptionInGallery = prefs[Keys.SHOW_DESCRIPTION_IN_GALLERY] ?: d.showDescriptionInGallery,
+            autoRefreshCollections = prefs[Keys.AUTO_REFRESH_COLLECTIONS] ?: d.autoRefreshCollections,
+            convertHeifToJpeg = prefs[Keys.CONVERT_HEIF_TO_JPEG] ?: d.convertHeifToJpeg,
+            theme = safeEnum(prefs[Keys.THEME], d.theme),
+            accentColor = safeEnum(prefs[Keys.ACCENT_COLOR], d.accentColor),
+            startupScreen = safeEnum(prefs[Keys.STARTUP_SCREEN], d.startupScreen),
+            keepScreenAwake = prefs[Keys.KEEP_SCREEN_AWAKE] ?: d.keepScreenAwake,
+            sortOption = safeEnum(prefs[Keys.SORT_OPTION], d.sortOption),
+            showScreenshots = prefs[Keys.SHOW_SCREENSHOTS] ?: d.showScreenshots,
+            showHiddenFiles = prefs[Keys.SHOW_HIDDEN_FILES] ?: d.showHiddenFiles,
+            showRawPhotos = prefs[Keys.SHOW_RAW_PHOTOS] ?: d.showRawPhotos,
+            showVideos = prefs[Keys.SHOW_VIDEOS] ?: d.showVideos,
+
+            minWidth = prefs[Keys.MIN_WIDTH] ?: d.minWidth,
+            maxWidth = prefs[Keys.MAX_WIDTH] ?: d.maxWidth,
+            minHeight = prefs[Keys.MIN_HEIGHT] ?: d.minHeight,
+            maxHeight = prefs[Keys.MAX_HEIGHT] ?: d.maxHeight,
+            fromDate = prefs[Keys.FROM_DATE] ?: d.fromDate,
+            toDate = prefs[Keys.TO_DATE] ?: d.toDate,
+            minSize = prefs[Keys.MIN_SIZE] ?: d.minSize,
+            maxSize = prefs[Keys.MAX_SIZE] ?: d.maxSize,
+            mimeTypes = prefs[Keys.MIME_TYPES] ?: d.mimeTypes,
+
+            aiBackend = safeEnum(prefs[Keys.AI_BACKEND], d.aiBackend),
+            currentModelId = prefs[Keys.CURRENT_MODEL_ID] ?: d.currentModelId,
+            responseLanguage = prefs[Keys.RESPONSE_LANGUAGE] ?: d.responseLanguage,
+            responseLength = safeEnum(prefs[Keys.RESPONSE_LENGTH], d.responseLength),
+            enableStreaming = prefs[Keys.ENABLE_STREAMING] ?: d.enableStreaming,
+            autoGenerateDescriptions = prefs[Keys.AUTO_GENERATE_DESCRIPTIONS] ?: d.autoGenerateDescriptions,
+            autoRunClassifier = prefs[Keys.AUTO_RUN_CLASSIFIER] ?: d.autoRunClassifier,
+            temperature = prefs[Keys.TEMPERATURE] ?: d.temperature,
+            topP = prefs[Keys.TOP_P] ?: d.topP,
+            topK = prefs[Keys.TOP_K] ?: d.topK,
+            provideTechnicalDetails = prefs[Keys.PROVIDE_TECHNICAL_DETAILS] ?: d.provideTechnicalDetails,
+
+            playLoopDuringGeneration = prefs[Keys.PLAY_LOOP_DURING_GENERATION] ?: d.playLoopDuringGeneration,
+            playSoundOnGenerated = prefs[Keys.PLAY_SOUND_ON_GENERATED] ?: d.playSoundOnGenerated,
+            playSoundOnReply = prefs[Keys.PLAY_SOUND_ON_REPLY] ?: d.playSoundOnReply,
+            playSoundOnDelete = prefs[Keys.PLAY_SOUND_ON_DELETE] ?: d.playSoundOnDelete,
+            enableHapticFeedback = prefs[Keys.ENABLE_HAPTIC_FEEDBACK] ?: d.enableHapticFeedback,
+            hapticSensitivity = prefs[Keys.HAPTIC_SENSITIVITY] ?: d.hapticSensitivity,
+
+            removeLocationOnShare = prefs[Keys.REMOVE_LOCATION_ON_SHARE] ?: d.removeLocationOnShare,
+            removeMetadataOnShare = prefs[Keys.REMOVE_METADATA_ON_SHARE] ?: d.removeMetadataOnShare,
+
+            enableSecureCollections = prefs[Keys.ENABLE_SECURE_COLLECTIONS] ?: d.enableSecureCollections,
+            showSecureCollectionsInList = prefs[Keys.SHOW_SECURE_COLLECTIONS_IN_LIST] ?: d.showSecureCollectionsInList,
+            encryptionMode = safeEnum(prefs[Keys.ENCRYPTION_MODE], d.encryptionMode),
+            customPasswordHash = prefs[Keys.CUSTOM_PASSWORD_HASH],
+            customPasswordSalt = prefs[Keys.CUSTOM_PASSWORD_SALT],
+            customPasswordIterations = prefs[Keys.CUSTOM_PASSWORD_ITERATIONS],
+
+            hasRequestedPermissions = prefs[Keys.PERMISSION_REQUESTED] ?: d.hasRequestedPermissions
+        )
+    }
+
+    private fun MutablePreferences.write(settings: AppSettings) {
+        val prefs = this
+        prefs[Keys.VIEW_MODE] = settings.viewMode.name
+        prefs[Keys.GRID_COLUMNS] = settings.gridColumns
+        prefs[Keys.SHOW_DESCRIPTION_IN_GALLERY] = settings.showDescriptionInGallery
+        prefs[Keys.AUTO_REFRESH_COLLECTIONS] = settings.autoRefreshCollections
+        prefs[Keys.CONVERT_HEIF_TO_JPEG] = settings.convertHeifToJpeg
+        prefs[Keys.THEME] = settings.theme.name
+        prefs[Keys.ACCENT_COLOR] = settings.accentColor.name
+        prefs[Keys.STARTUP_SCREEN] = settings.startupScreen.name
+        prefs[Keys.KEEP_SCREEN_AWAKE] = settings.keepScreenAwake
+        prefs[Keys.SORT_OPTION] = settings.sortOption.name
+        prefs[Keys.SHOW_SCREENSHOTS] = settings.showScreenshots
+        prefs[Keys.SHOW_HIDDEN_FILES] = settings.showHiddenFiles
+        prefs[Keys.SHOW_RAW_PHOTOS] = settings.showRawPhotos
+        prefs[Keys.SHOW_VIDEOS] = settings.showVideos
+
+        prefs[Keys.MIN_WIDTH] = settings.minWidth
+        prefs[Keys.MAX_WIDTH] = settings.maxWidth
+        prefs[Keys.MIN_HEIGHT] = settings.minHeight
+        prefs[Keys.MAX_HEIGHT] = settings.maxHeight
+        prefs[Keys.FROM_DATE] = settings.fromDate
+        prefs[Keys.TO_DATE] = settings.toDate
+        prefs[Keys.MIN_SIZE] = settings.minSize
+        prefs[Keys.MAX_SIZE] = settings.maxSize
+        prefs[Keys.MIME_TYPES] = settings.mimeTypes
+
+        prefs[Keys.AI_BACKEND] = settings.aiBackend.name
+        prefs[Keys.CURRENT_MODEL_ID] = settings.currentModelId
+        prefs[Keys.RESPONSE_LANGUAGE] = settings.responseLanguage
+        prefs[Keys.RESPONSE_LENGTH] = settings.responseLength.name
+        prefs[Keys.ENABLE_STREAMING] = settings.enableStreaming
+        prefs[Keys.AUTO_GENERATE_DESCRIPTIONS] = settings.autoGenerateDescriptions
+        prefs[Keys.AUTO_RUN_CLASSIFIER] = settings.autoRunClassifier
+        prefs[Keys.TEMPERATURE] = settings.temperature
+        prefs[Keys.TOP_P] = settings.topP
+        prefs[Keys.TOP_K] = settings.topK
+        prefs[Keys.PROVIDE_TECHNICAL_DETAILS] = settings.provideTechnicalDetails
+
+        prefs[Keys.PLAY_LOOP_DURING_GENERATION] = settings.playLoopDuringGeneration
+        prefs[Keys.PLAY_SOUND_ON_GENERATED] = settings.playSoundOnGenerated
+        prefs[Keys.PLAY_SOUND_ON_REPLY] = settings.playSoundOnReply
+        prefs[Keys.PLAY_SOUND_ON_DELETE] = settings.playSoundOnDelete
+        prefs[Keys.ENABLE_HAPTIC_FEEDBACK] = settings.enableHapticFeedback
+        prefs[Keys.HAPTIC_SENSITIVITY] = settings.hapticSensitivity
+
+        prefs[Keys.REMOVE_LOCATION_ON_SHARE] = settings.removeLocationOnShare
+        prefs[Keys.REMOVE_METADATA_ON_SHARE] = settings.removeMetadataOnShare
+
+        prefs[Keys.ENABLE_SECURE_COLLECTIONS] = settings.enableSecureCollections
+        prefs[Keys.SHOW_SECURE_COLLECTIONS_IN_LIST] = settings.showSecureCollectionsInList
+        prefs[Keys.ENCRYPTION_MODE] = settings.encryptionMode.name
+        settings.customPasswordHash?.let { prefs[Keys.CUSTOM_PASSWORD_HASH] = it } ?: prefs.remove(Keys.CUSTOM_PASSWORD_HASH)
+        settings.customPasswordSalt?.let { prefs[Keys.CUSTOM_PASSWORD_SALT] = it } ?: prefs.remove(Keys.CUSTOM_PASSWORD_SALT)
+        settings.customPasswordIterations?.let { prefs[Keys.CUSTOM_PASSWORD_ITERATIONS] = it } ?: prefs.remove(Keys.CUSTOM_PASSWORD_ITERATIONS)
+
+        prefs[Keys.PERMISSION_REQUESTED] = settings.hasRequestedPermissions
     }
 }

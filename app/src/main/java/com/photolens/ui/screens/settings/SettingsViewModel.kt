@@ -2,159 +2,150 @@ package com.photolens.ui.screens.settings
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.photolens.data.local.LiteRtLmManager
 import com.photolens.data.local.SettingsDataStore
+import com.photolens.data.local.VaultSession
 import com.photolens.data.model.*
+import com.photolens.data.repository.PhotoRepository
 import com.photolens.util.PasswordHasher
-import com.photolens.util.TtsManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Locale
 import javax.inject.Inject
 
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
     private val settingsDataStore: SettingsDataStore,
-    private val ttsManager: TtsManager
+    private val photoRepository: PhotoRepository,
+    private val liteRtLmManager: LiteRtLmManager,
+    private val vaultSession: VaultSession
 ) : ViewModel() {
 
     val settings: StateFlow<AppSettings> = settingsDataStore.settings
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppSettings())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
 
-    val availableEngines: StateFlow<List<android.speech.tts.TextToSpeech.EngineInfo>> = flow {
-        emit(withContext(Dispatchers.IO) { ttsManager.getEngines() })
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val vaultUnlocked: StateFlow<Boolean> = vaultSession.unlocked
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val availableLanguages: StateFlow<List<Locale>> = settings
-        .map { it.ttsEngine }
-        .distinctUntilChanged()
-        .combine(ttsManager.isReady) { engine, _ -> engine }
-        .flatMapLatest { engine -> flow { emit(ttsManager.getLanguagesForEngine(engine)) } }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private val _messages = Channel<String>(Channel.BUFFERED)
+    val messages: Flow<String> = _messages.receiveAsFlow()
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val availableVoices: StateFlow<List<android.speech.tts.Voice>> = settings
-        .map { it.ttsLanguage to it.ttsEngine }
-        .distinctUntilChanged()
-        .combine(ttsManager.isReady) { pair, _ -> pair }
-        .flatMapLatest { (lang, _) ->
-            flow {
-                val locale = try { Locale.forLanguageTag(lang) } catch (_: Exception) { Locale.US }
-                emit(ttsManager.getVoicesForLanguage(locale))
-            }
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private val _busy = MutableStateFlow<String?>(null)
+    val busy: StateFlow<String?> = _busy.asStateFlow()
 
-    fun testTts() {
-        ttsManager.speak("This is a test of the PhotoLens text to speech engine. Everything seems to be working correctly.")
-    }
-
-    private fun updateSettings(newSettings: AppSettings) {
-        viewModelScope.launch { settingsDataStore.updateSettings(newSettings) }
+    /** Every write is an atomic transform of the latest stored settings, so quick toggles never overwrite each other. */
+    private fun update(transform: (AppSettings) -> AppSettings) {
+        viewModelScope.launch { settingsDataStore.updateSettings(transform) }
     }
 
     // ── Gallery ───────────────────────────────────────────────────────────────
-    fun setViewMode(viewMode: ViewMode) = updateSettings(settings.value.copy(viewMode = viewMode))
-    fun toggleViewMode() = setViewMode(if (settings.value.viewMode == ViewMode.GRID) ViewMode.LIST else ViewMode.GRID)
-    fun setGridColumns(columns: Int) = updateSettings(settings.value.copy(gridColumns = columns))
-    fun setShowDescriptionInGallery(enabled: Boolean) = updateSettings(settings.value.copy(showDescriptionInGallery = enabled))
-    fun setAutoRefreshCollections(enabled: Boolean) = updateSettings(settings.value.copy(autoRefreshCollections = enabled))
-    fun setConvertHeifToJpeg(enabled: Boolean) = updateSettings(settings.value.copy(convertHeifToJpeg = enabled))
-    fun setTheme(theme: AppTheme) = updateSettings(settings.value.copy(theme = theme))
-    fun setAccentColor(accent: AccentColor) = updateSettings(settings.value.copy(accentColor = accent))
-    fun setStartupScreen(screen: StartupScreen) = updateSettings(settings.value.copy(startupScreen = screen))
-    fun setKeepScreenAwake(enabled: Boolean) = updateSettings(settings.value.copy(keepScreenAwake = enabled))
-    fun setSortOption(option: SortOption) = updateSettings(settings.value.copy(sortOption = option))
-    fun setGroupSimilar(enabled: Boolean) = updateSettings(settings.value.copy(groupSimilar = enabled))
-    fun setStackBurst(enabled: Boolean) = updateSettings(settings.value.copy(stackBurst = enabled))
-    fun setShowScreenshots(enabled: Boolean) = updateSettings(settings.value.copy(showScreenshots = enabled))
-    fun setShowHiddenFiles(enabled: Boolean) = updateSettings(settings.value.copy(showHiddenFiles = enabled))
-    fun setShowRawPhotos(enabled: Boolean) = updateSettings(settings.value.copy(showRawPhotos = enabled))
-    fun setShowVideos(enabled: Boolean) = updateSettings(settings.value.copy(showVideos = enabled))
+    fun setViewMode(viewMode: ViewMode) = update { it.copy(viewMode = viewMode) }
+    fun setGridColumns(columns: Int) = update { it.copy(gridColumns = columns.coerceIn(2, 6)) }
+    fun setShowDescriptionInGallery(enabled: Boolean) = update { it.copy(showDescriptionInGallery = enabled) }
+    fun setConvertHeifToJpeg(enabled: Boolean) = update { it.copy(convertHeifToJpeg = enabled) }
+    fun setTheme(theme: AppTheme) = update { it.copy(theme = theme) }
+    fun setAccentColor(accent: AccentColor) = update { it.copy(accentColor = accent) }
+    fun setStartupScreen(screen: StartupScreen) = update { it.copy(startupScreen = screen) }
+    fun setKeepScreenAwake(enabled: Boolean) = update { it.copy(keepScreenAwake = enabled) }
+    fun setSortOption(option: SortOption) = update { it.copy(sortOption = option) }
+    fun setShowScreenshots(enabled: Boolean) = update { it.copy(showScreenshots = enabled) }
+    fun setShowHiddenFiles(enabled: Boolean) = update { it.copy(showHiddenFiles = enabled) }
+    fun setShowRawPhotos(enabled: Boolean) = update { it.copy(showRawPhotos = enabled) }
+    fun setShowVideos(enabled: Boolean) = update { it.copy(showVideos = enabled) }
 
     // ── AI ────────────────────────────────────────────────────────────────────
-    fun setBackend(backend: Backend) = updateSettings(settings.value.copy(aiBackend = backend))
-    fun setCurrentModel(modelId: String) = updateSettings(settings.value.copy(currentModelId = modelId))
-    fun setResponseMode(mode: ResponseMode) = updateSettings(settings.value.copy(responseMode = mode))
-    fun setThinkingBudget(budget: Int) = updateSettings(settings.value.copy(thinkingBudget = budget))
-    fun setResponseLanguage(lang: String) = updateSettings(settings.value.copy(responseLanguage = lang))
-    fun setResponseLength(length: ResponseLength) = updateSettings(settings.value.copy(responseLength = length))
-    fun setProvideTechnicalDetails(enabled: Boolean) = updateSettings(settings.value.copy(provideTechnicalDetails = enabled))
-    fun setEnableStreaming(enabled: Boolean) = updateSettings(settings.value.copy(enableStreaming = enabled))
-    fun setAutoGenerateDescriptions(enabled: Boolean) = updateSettings(settings.value.copy(autoGenerateDescriptions = enabled))
-    fun setAutoRunClassifier(enabled: Boolean) = updateSettings(settings.value.copy(autoRunClassifier = enabled))
-    fun setTemperature(value: Float) = updateSettings(settings.value.copy(temperature = value))
-    fun setTopP(value: Float) = updateSettings(settings.value.copy(topP = value))
-    fun setTopK(value: Int) = updateSettings(settings.value.copy(topK = value))
+    fun setBackend(backend: Backend) {
+        if (settings.value.aiBackend == backend) return
+        viewModelScope.launch {
+            settingsDataStore.updateSettings { it.copy(aiBackend = backend) }
+            // The engine is built for one backend; rebuild it on next use.
+            liteRtLmManager.reinitialize()
+        }
+    }
+    fun setResponseLanguage(lang: String) = update { it.copy(responseLanguage = lang) }
+    fun setResponseLength(length: ResponseLength) = update { it.copy(responseLength = length) }
+    fun setProvideTechnicalDetails(enabled: Boolean) = update { it.copy(provideTechnicalDetails = enabled) }
+    fun setEnableStreaming(enabled: Boolean) = update { it.copy(enableStreaming = enabled) }
+    fun setAutoGenerateDescriptions(enabled: Boolean) = update { it.copy(autoGenerateDescriptions = enabled) }
+    fun setAutoRunClassifier(enabled: Boolean) = update { it.copy(autoRunClassifier = enabled) }
+    fun setTemperature(value: Float) = update { it.copy(temperature = value.coerceIn(0f, 2f)) }
+    fun setTopP(value: Float) = update { it.copy(topP = value.coerceIn(0f, 1f)) }
+    fun setTopK(value: Int) = update { it.copy(topK = value.coerceIn(1, 100)) }
 
     // ── Sound ─────────────────────────────────────────────────────────────────
-    fun setPlayLoopDuringGeneration(enabled: Boolean) = updateSettings(settings.value.copy(playLoopDuringGeneration = enabled))
-    fun setPlaySoundOnGenerated(enabled: Boolean) = updateSettings(settings.value.copy(playSoundOnGenerated = enabled))
-    fun setPlaySoundOnReply(enabled: Boolean) = updateSettings(settings.value.copy(playSoundOnReply = enabled))
-    fun setPlaySoundOnDelete(enabled: Boolean) = updateSettings(settings.value.copy(playSoundOnDelete = enabled))
-    fun setEnableHapticFeedback(enabled: Boolean) = updateSettings(settings.value.copy(enableHapticFeedback = enabled))
-    fun setHapticSensitivity(value: Float) = updateSettings(settings.value.copy(hapticSensitivity = value))
+    fun setPlayLoopDuringGeneration(enabled: Boolean) = update { it.copy(playLoopDuringGeneration = enabled) }
+    fun setPlaySoundOnGenerated(enabled: Boolean) = update { it.copy(playSoundOnGenerated = enabled) }
+    fun setPlaySoundOnReply(enabled: Boolean) = update { it.copy(playSoundOnReply = enabled) }
+    fun setPlaySoundOnDelete(enabled: Boolean) = update { it.copy(playSoundOnDelete = enabled) }
+    fun setEnableHapticFeedback(enabled: Boolean) = update { it.copy(enableHapticFeedback = enabled) }
+    fun setHapticSensitivity(value: Float) = update { it.copy(hapticSensitivity = value.coerceIn(0f, 1f)) }
 
-    // ── Secure sharing ────────────────────────────────────────────────────────
-    fun setRemoveLocationOnShare(enabled: Boolean) = updateSettings(settings.value.copy(removeLocationOnShare = enabled))
-    fun setRemoveMetadataOnShare(enabled: Boolean) = updateSettings(settings.value.copy(removeMetadataOnShare = enabled))
+    // ── Sharing ───────────────────────────────────────────────────────────────
+    fun setRemoveLocationOnShare(enabled: Boolean) = update { it.copy(removeLocationOnShare = enabled) }
+    fun setRemoveMetadataOnShare(enabled: Boolean) = update { it.copy(removeMetadataOnShare = enabled) }
 
-    // ── Security ──────────────────────────────────────────────────────────────
-    fun setEnableSecureCollections(enabled: Boolean) = updateSettings(settings.value.copy(enableSecureCollections = enabled))
-    fun setShowSecureCollectionsInList(enabled: Boolean) = updateSettings(settings.value.copy(showSecureCollectionsInList = enabled))
-    fun setEncryptionMode(mode: EncryptionMode) = updateSettings(settings.value.copy(encryptionMode = mode))
+    // ── Vault (the screen asks the user to unlock before calling these) ───────
 
-    /**
-     * FIX: Hash the password on a background thread before storing.
-     * The plaintext is never written to DataStore or AppSettings.
-     * Passing null clears the stored hash and salt (removes the password).
-     */
-    fun setCustomPassword(plaintext: String?) {
-        viewModelScope.launch(Dispatchers.IO) {
-            if (plaintext.isNullOrBlank()) {
-                updateSettings(settings.value.copy(customPasswordHash = null, customPasswordSalt = null))
-            } else {
-                val hashed = PasswordHasher.hash(plaintext)
-                updateSettings(settings.value.copy(
-                    customPasswordHash = hashed.hash,
-                    customPasswordSalt = hashed.salt
-                ))
+    fun setEnableSecureCollections(enabled: Boolean) {
+        if (enabled) { update { it.copy(enableSecureCollections = true) }; return }
+        viewModelScope.launch {
+            _busy.value = "Restoring vault photos…"
+            try {
+                val restored = photoRepository.restoreAll()
+                if (photoRepository.hasVaultPhotos()) {
+                    _messages.send("Some vault photos couldn't be restored, so the vault stays on.")
+                } else {
+                    settingsDataStore.updateSettings { it.copy(enableSecureCollections = false) }
+                    vaultSession.lock()
+                    if (restored > 0) _messages.send("Restored $restored photo${if (restored == 1) "" else "s"} to the gallery")
+                }
+            } finally {
+                _busy.value = null
             }
         }
     }
 
+    fun setShowSecureCollectionsInList(enabled: Boolean) = update { it.copy(showSecureCollectionsInList = enabled) }
+
+    fun setEncryptionMode(mode: EncryptionMode) {
+        if (mode == EncryptionMode.CUSTOM && !settings.value.hasCustomPassword) {
+            viewModelScope.launch { _messages.send("Set a vault password first") }
+            return
+        }
+        update { it.copy(encryptionMode = mode) }
+    }
+
     /**
-     * Verify a plaintext password against the stored hash.
-     * Returns true if it matches, false otherwise.
-     * Call on a background thread — hashing takes ~5ms.
+     * Sets or changes the vault password. When one already exists, [current] must match it.
+     * Returns an error message, or null on success.
      */
-    suspend fun verifyCustomPassword(plaintext: String): Boolean = withContext(Dispatchers.IO) {
-        val current = settings.value
-        val hash = current.customPasswordHash ?: return@withContext false
-        val salt = current.customPasswordSalt ?: return@withContext false
-        PasswordHasher.verify(plaintext, PasswordHasher.HashedPassword(hash, salt))
+    suspend fun changePassword(current: CharArray?, new: CharArray): String? = withContext(Dispatchers.Default) {
+        try {
+            if (new.size < MIN_PASSWORD_LENGTH) return@withContext "Use at least $MIN_PASSWORD_LENGTH characters"
+            val s = settingsDataStore.settings.first()
+            if (s.hasCustomPassword) {
+                val stored = PasswordHasher.HashedPassword(s.customPasswordHash!!, s.customPasswordSalt!!, s.customPasswordIterations ?: PasswordHasher.LEGACY_ITERATIONS)
+                if (current == null || !PasswordHasher.verify(current, stored)) return@withContext "Current password is wrong"
+            }
+            val hashed = PasswordHasher.hash(new)
+            settingsDataStore.updateSettings {
+                it.copy(customPasswordHash = hashed.hash, customPasswordSalt = hashed.salt, customPasswordIterations = hashed.iterations, encryptionMode = EncryptionMode.CUSTOM)
+            }
+            null
+        } finally {
+            current?.fill('\u0000')
+            new.fill('\u0000')
+        }
     }
 
-    // ── TTS ───────────────────────────────────────────────────────────────────
-    fun setTtsEngine(engine: String?) {
-        updateSettings(settings.value.copy(ttsEngine = engine, ttsLanguage = "en-US", ttsVoice = null))
-        ttsManager.updateSettings()
+    /** Removes the vault password and switches back to device unlock. */
+    fun removePassword() = update {
+        it.copy(customPasswordHash = null, customPasswordSalt = null, customPasswordIterations = null, encryptionMode = EncryptionMode.BIOMETRIC)
     }
-    fun setTtsLanguage(lang: String) {
-        updateSettings(settings.value.copy(ttsLanguage = lang, ttsVoice = null))
-        ttsManager.updateSettings()
-    }
-    fun setTtsPitch(pitch: Float) { updateSettings(settings.value.copy(ttsPitch = pitch)); ttsManager.updateSettings() }
-    fun setTtsRate(rate: Float)   { updateSettings(settings.value.copy(ttsRate = rate));   ttsManager.updateSettings() }
-    fun setTtsVoice(voice: String?) { updateSettings(settings.value.copy(ttsVoice = voice)); ttsManager.updateSettings() }
 
-    // ── Reader ────────────────────────────────────────────────────────────────
-    fun setReadMode(mode: ReadMode) = updateSettings(settings.value.copy(readMode = mode))
-    fun setAutoplayOnLoad(enabled: Boolean) = updateSettings(settings.value.copy(autoplayOnLoad = enabled))
-    fun setStopOnBackground(enabled: Boolean) = updateSettings(settings.value.copy(stopOnBackground = enabled))
-    fun setCharChunkSize(size: Int) = updateSettings(settings.value.copy(charChunkSize = size))
+    fun lockVault() = vaultSession.lock()
+
+    companion object { const val MIN_PASSWORD_LENGTH = 4 }
 }

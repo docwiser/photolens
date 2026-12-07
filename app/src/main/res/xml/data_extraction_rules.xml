@@ -1,11 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ backup rules. Photo descriptions, the vault and AI models stay on the device. -->
 <data-extraction-rules>
     <cloud-backup>
-        <exclude domain="database" path="photolens.db" />
+        <exclude domain="database" path="." />
         <exclude domain="file" path="models" />
         <exclude domain="file" path="secure_photos" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="models" />
+        <exclude domain="file" path="secure_photos" />
     </device-transfer>
 </data-extraction-rules>

@@ -14,8 +14,8 @@ android {
         applicationId = "com.photolens"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.2.0"
+        versionCode = 3
+        versionName = "1.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -56,6 +56,8 @@ android {
             excludes += "META-INF/versions/9/previous-compilation-data.bin"
         }
         jniLibs {
+            // LiteRT-LM loads its GPU/OpenCL delegates from the extracted native library
+            // directory, so native libraries must be extracted at install time.
             useLegacyPackaging = true
         }
     }
@@ -63,6 +65,11 @@ android {
 
 kotlin {
     jvmToolchain(21)
+}
+
+ksp {
+    // Exported Room schemas let future versions ship real migrations instead of wiping data.
+    arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 dependencies {
@@ -100,11 +107,12 @@ dependencies {
     // DataStore Preferences
     implementation(libs.androidx.datastore.preferences)
 
-    // Coil for image loading
+    // Coil for image loading (+ video frame thumbnails)
     implementation(libs.coil.compose)
+    implementation(libs.coil.video)
 
     // LiteRT-LM (Google AI Edge)
-    implementation("com.google.ai.edge.litertlm:litertlm-android:0.11.0")
+    implementation(libs.litertlm.android)
 
     // OkHttp for model download
     implementation(libs.okhttp)
@@ -121,9 +129,9 @@ dependencies {
     // OSS Licenses
     implementation(libs.google.oss.licenses)
 
-    // Markdown Renderer
-
-    testImplementation("junit:junit:4.13.2")
+    testImplementation(libs.junit)
+    testImplementation(libs.org.json)
+    testImplementation(libs.kotlinx.coroutines.test)
 
     debugImplementation(libs.androidx.ui.tooling)
     debugImplementation(libs.androidx.ui.test.manifest)

@@ -4,34 +4,44 @@ import android.net.Uri
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.photolens.data.local.ChatSessionLostException
 import com.photolens.data.local.LiteRtLmManager
+import com.photolens.data.local.MediaFiles
+import com.photolens.data.local.ModelNotDownloadedException
 import com.photolens.data.local.SettingsDataStore
+import com.photolens.data.local.VaultSession
+import com.photolens.data.model.AppSettings
+import com.photolens.data.model.Photo
 import com.photolens.data.repository.PhotoRepository
+import com.photolens.ui.screens.home.MAX_CHAT_PHOTOS
 import com.photolens.util.SoundManager
 import com.photolens.util.VoiceToTextParser
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.net.URLDecoder
-import java.nio.charset.StandardCharsets
+import java.io.File
+import java.util.Locale
 import javax.inject.Inject
 
 data class Message(
     val content: String,
     val isUser: Boolean,
     val isStreaming: Boolean = false,
-    val thoughts: String? = null
+    val isError: Boolean = false
 )
 
 data class AskUiState(
-    val photoUris: List<Uri> = emptyList(),
+    val photos: List<Photo> = emptyList(),
     val messages: List<Message> = emptyList(),
     val isSending: Boolean = false,
     val isListening: Boolean = false,
     val isSessionReady: Boolean = false,
+    /** Set when the chat can't start (e.g. no model downloaded). */
+    val setupError: String? = null,
+    val needsModel: Boolean = false,
+    val voiceError: String? = null,
     val currentInput: String = ""
 )
 
@@ -40,123 +50,160 @@ class AskViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     private val photoRepository: PhotoRepository,
     private val liteRtLmManager: LiteRtLmManager,
+    private val mediaFiles: MediaFiles,
     private val voiceToTextParser: VoiceToTextParser,
     private val soundManager: SoundManager,
     private val settingsDataStore: SettingsDataStore,
-    val ttsManager: com.photolens.util.TtsManager
+    private val vaultSession: VaultSession
 ) : ViewModel() {
 
-    private val encodedUri: String? = savedStateHandle.get<String>("uri")
+    private val initialIds: List<Long> = savedStateHandle.get<String>("ids").orEmpty()
+        .split(',').mapNotNull { it.trim().toLongOrNull() }
+
     private val _uiState = MutableStateFlow(AskUiState())
     val uiState: StateFlow<AskUiState> = _uiState.asStateFlow()
 
-    val settings: StateFlow<com.photolens.data.model.AppSettings> = settingsDataStore.settings
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), com.photolens.data.model.AppSettings())
+    val settings: StateFlow<AppSettings> = settingsDataStore.settings
+        .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
 
+    private var chatToken: Long? = null
     private var currentJob: Job? = null
 
     init {
-        encodedUri?.let {
-            val decodedUri = URLDecoder.decode(it, StandardCharsets.UTF_8.toString())
-            _uiState.update { state -> state.copy(photoUris = listOf(Uri.parse(decodedUri))) }
-        }
-
         viewModelScope.launch {
-            val s = settings.filter { it.currentModelId.isNotBlank() }.first()
-            // prepareChatSession now closes the description session and opens a chat session —
-            // exactly one Conversation alive at all times.
-            val success = liteRtLmManager.prepareChatSession(s)
-            _uiState.update { it.copy(isSessionReady = success) }
+            val unlocked = vaultSession.unlocked.value
+            val photos = initialIds.take(MAX_CHAT_PHOTOS).mapNotNull { photoRepository.getPhoto(it) }
+                .filter { !it.isSecure || unlocked }
+            _uiState.update { it.copy(photos = photos) }
         }
-
+        viewModelScope.launch { prepareSession() }
         viewModelScope.launch {
             voiceToTextParser.state.collect { state ->
-                _uiState.update { it.copy(isListening = state.isSpeaking) }
+                _uiState.update { it.copy(isListening = state.isSpeaking, voiceError = state.error) }
                 if (state.spokenText.isNotEmpty()) onInputChange(state.spokenText)
             }
         }
     }
 
-    fun startListening() { voiceToTextParser.startListening() }
-    fun stopListening() { voiceToTextParser.stopListening() }
-    fun destroyVoiceParser() { voiceToTextParser.destroy() }
+    private suspend fun prepareSession(): Boolean = try {
+        val token = liteRtLmManager.prepareChatSession(settingsDataStore.settings.first())
+        chatToken = token
+        _uiState.update { it.copy(isSessionReady = true, setupError = null, needsModel = false) }
+        true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: ModelNotDownloadedException) {
+        _uiState.update { it.copy(isSessionReady = false, setupError = e.message, needsModel = true) }
+        false
+    } catch (e: Exception) {
+        _uiState.update { it.copy(isSessionReady = false, setupError = "The AI model couldn't start: ${e.localizedMessage ?: e.javaClass.simpleName}") }
+        false
+    }
 
-    fun onInputChange(input: String) { _uiState.update { it.copy(currentInput = input) } }
-    fun clearInput() { _uiState.update { it.copy(currentInput = "") } }
-    fun addPhoto(uri: Uri) { _uiState.update { it.copy(photoUris = it.photoUris + uri) } }
-    fun removePhoto(uri: Uri) { _uiState.update { it.copy(photoUris = it.photoUris - uri) } }
+    fun retrySetup() {
+        _uiState.update { it.copy(setupError = null) }
+        viewModelScope.launch { prepareSession() }
+    }
 
-    fun sendMessage() {
-        val prompt = _uiState.value.currentInput.trim()
-        val photoUris = _uiState.value.photoUris
-        if (prompt.isEmpty() || _uiState.value.isSending || !_uiState.value.isSessionReady) return
+    fun startListening() {
+        val lang = settings.value.responseLanguage
+        val device = Locale.getDefault()
+        voiceToTextParser.startListening(if (device.language == lang) device.toLanguageTag() else lang)
+    }
 
-        currentJob = viewModelScope.launch {
-            _uiState.update { state ->
-                state.copy(
-                    messages = state.messages + Message(prompt, isUser = true),
-                    currentInput = "",
-                    isSending = true
-                )
-            }
-            _uiState.update { state ->
-                state.copy(messages = state.messages + Message("", isUser = false, isStreaming = true))
-            }
+    fun stopListening() = voiceToTextParser.stopListening()
+    fun destroyVoiceParser() = voiceToTextParser.destroy()
 
-            if (photoUris.isEmpty()) {
-                _uiState.update { state ->
-                    val msgs = state.messages.dropLast(1) +
-                            Message("Error: No photos selected for chat.", isUser = false)
-                    state.copy(messages = msgs, isSending = false)
-                }
-                return@launch
-            }
+    fun onInputChange(input: String) = _uiState.update { it.copy(currentInput = input) }
+    fun clearInput() = _uiState.update { it.copy(currentInput = "") }
 
-            val primaryUri = photoUris.first()
-            val photoId = primaryUri.toString().hashCode().toLong()
-            val effectivePrompt = if (photoUris.size > 1) "[${photoUris.size} photos] $prompt" else prompt
-
-            var fullResponse = ""
-            var currentThoughts: String? = null
-
-            photoRepository.askQuestionWithThoughts(photoId, primaryUri, effectivePrompt)
-                .catch { e ->
-                    _uiState.update { state ->
-                        val msgs = state.messages.dropLast(1) +
-                                Message("Error: ${e.localizedMessage}", isUser = false)
-                        state.copy(messages = msgs, isSending = false)
-                    }
-                }
-                .collect { res ->
-                    if (res.isDone) return@collect
-                    fullResponse += res.text
-                    currentThoughts = res.thoughts
-                    _uiState.update { state ->
-                        val msgs = state.messages.toMutableList()
-                        if (msgs.isNotEmpty()) msgs[msgs.lastIndex] =
-                            Message(fullResponse, isUser = false, isStreaming = true, thoughts = currentThoughts)
-                        state.copy(messages = msgs)
-                    }
-                }
-
-            _uiState.update { state ->
-                val msgs = state.messages.toMutableList()
-                if (msgs.isNotEmpty()) msgs[msgs.lastIndex] =
-                    Message(fullResponse, isUser = false, isStreaming = false, thoughts = currentThoughts)
-                state.copy(messages = msgs, isSending = false)
-            }
-            soundManager.playSound("reply")
+    /** Adds a photo picked from another app to the chat. */
+    fun addPickedPhoto(uri: Uri) {
+        if (_uiState.value.photos.size >= MAX_CHAT_PHOTOS) return
+        viewModelScope.launch {
+            val local = mediaFiles.copyIncoming(uri) ?: return@launch
+            val photo = photoRepository.addTransientPhoto(local)
+            _uiState.update { it.copy(photos = it.photos + photo) }
         }
     }
 
-    fun playPageSound() { soundManager.playSound("page") }
+    /** Adds a camera capture (kept private, not saved to the gallery). */
+    fun addCapturedPhoto(file: File) {
+        if (!file.exists() || file.length() == 0L) { file.delete(); return }
+        val photo = photoRepository.addTransientPhoto(Uri.fromFile(file), "image/jpeg")
+        _uiState.update { it.copy(photos = it.photos + photo) }
+    }
+
+    fun removePhoto(photo: Photo) = _uiState.update { it.copy(photos = it.photos - photo) }
+
+    fun sendMessage() {
+        val prompt = _uiState.value.currentInput.trim()
+        if (prompt.isEmpty() || _uiState.value.isSending || !_uiState.value.isSessionReady) return
+        _uiState.update { it.copy(messages = it.messages + Message(prompt, isUser = true), currentInput = "") }
+        streamReply(prompt)
+    }
+
+    /** Re-asks the question before the reply at [index] in a fresh conversation. */
+    fun regenerateMessage(index: Int) {
+        val state = _uiState.value
+        if (index <= 0 || state.isSending || !state.isSessionReady) return
+        val question = state.messages.getOrNull(index - 1)?.takeIf { it.isUser } ?: return
+        _uiState.update { it.copy(messages = it.messages.take(index)) }
+        streamReply(question.content, resetFirst = true)
+    }
+
+    private fun streamReply(prompt: String, resetFirst: Boolean = false) {
+        val photoIds = _uiState.value.photos.map { it.id }
+        currentJob = viewModelScope.launch {
+            _uiState.update { it.copy(isSending = true, messages = it.messages + Message("", isUser = false, isStreaming = true)) }
+            var reply = ""
+            var error: String? = null
+            var attempt = 0
+            while (true) {
+                try {
+                    val token = chatToken ?: throw ChatSessionLostException()
+                    if (resetFirst && attempt == 0) liteRtLmManager.resetChat(token, settings.value)
+                    reply = ""
+                    photoRepository.askQuestion(token, photoIds, prompt).collect { res ->
+                        if (res.isDone) return@collect
+                        reply += res.text
+                        updateLast(Message(reply, isUser = false, isStreaming = true))
+                    }
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: ChatSessionLostException) {
+                    // Another screen took the engine (or it was released). Reclaim it once.
+                    if (attempt++ == 0 && prepareSession()) continue
+                    error = e.message
+                    break
+                } catch (e: Exception) {
+                    error = e.localizedMessage ?: "Something went wrong"
+                    break
+                }
+            }
+            if (error != null) {
+                updateLast(Message(if (reply.isBlank()) "Error: $error" else "$reply\n\n_(Stopped: $error)_", isUser = false, isError = true))
+            } else {
+                updateLast(Message(reply.trim(), isUser = false))
+                soundManager.playSound("reply")
+            }
+            _uiState.update { it.copy(isSending = false) }
+        }
+    }
+
+    private fun updateLast(message: Message) = _uiState.update { state ->
+        if (state.messages.isEmpty()) state
+        else state.copy(messages = state.messages.dropLast(1) + message)
+    }
 
     fun stopResponse() {
         currentJob?.cancel()
         _uiState.update { state ->
-            val msgs = state.messages.toMutableList()
-            if (msgs.isNotEmpty() && msgs.last().isStreaming)
-                msgs[msgs.lastIndex] = msgs.last().copy(isStreaming = false)
+            val last = state.messages.lastOrNull()
+            val msgs = if (last != null && last.isStreaming) {
+                if (last.content.isBlank()) state.messages.dropLast(1) else state.messages.dropLast(1) + last.copy(isStreaming = false)
+            } else state.messages
             state.copy(messages = msgs, isSending = false)
         }
     }
@@ -165,71 +212,23 @@ class AskViewModel @Inject constructor(
         stopResponse()
         _uiState.update { it.copy(messages = emptyList()) }
         viewModelScope.launch {
-            liteRtLmManager.prepareChatSession(settings.value)
-        }
-    }
-
-    fun regenerateMessage(index: Int) {
-        if (index <= 0 || _uiState.value.isSending || !_uiState.value.isSessionReady) return
-        val userMessage = _uiState.value.messages[index - 1]
-        if (!userMessage.isUser) return
-        val photoUris = _uiState.value.photoUris
-        if (photoUris.isEmpty()) return
-        val primaryUri = photoUris.first()
-        val prompt = userMessage.content
-
-        currentJob = viewModelScope.launch {
-            if (index == 1) {
-                liteRtLmManager.prepareChatSession(settings.value)
+            val token = chatToken
+            try {
+                if (token != null) liteRtLmManager.resetChat(token, settings.value) else prepareSession()
+            } catch (e: ChatSessionLostException) {
+                prepareSession()
+            } catch (_: Exception) {
             }
-            _uiState.update { state ->
-                val newMsgs = state.messages.take(index).toMutableList()
-                newMsgs.add(Message("", isUser = false, isStreaming = true))
-                state.copy(messages = newMsgs, isSending = true)
-            }
-
-            var fullResponse = ""
-            var currentThoughts: String? = null
-            val photoId = primaryUri.toString().hashCode().toLong()
-
-            photoRepository.askQuestionWithThoughts(photoId, primaryUri, prompt)
-                .catch { e ->
-                    _uiState.update { state ->
-                        val msgs = state.messages.dropLast(1) +
-                                Message("Error: ${e.localizedMessage}", isUser = false)
-                        state.copy(messages = msgs, isSending = false)
-                    }
-                }
-                .collect { res ->
-                    if (res.isDone) return@collect
-                    fullResponse += res.text
-                    currentThoughts = res.thoughts
-                    _uiState.update { state ->
-                        val msgs = state.messages.toMutableList()
-                        if (msgs.isNotEmpty()) msgs[msgs.lastIndex] =
-                            Message(fullResponse, isUser = false, isStreaming = true, thoughts = currentThoughts)
-                        state.copy(messages = msgs)
-                    }
-                }
-
-            _uiState.update { state ->
-                val msgs = state.messages.toMutableList()
-                if (msgs.isNotEmpty()) msgs[msgs.lastIndex] =
-                    Message(fullResponse, isUser = false, isStreaming = false, thoughts = currentThoughts)
-                state.copy(messages = msgs, isSending = false)
-            }
-            soundManager.playSound("reply")
         }
     }
 
     fun exportChat(): String = _uiState.value.messages.joinToString("\n\n") { msg ->
-        val role = if (msg.isUser) "User" else "Assistant"
-        "[$role]: ${msg.content}"
+        "${if (msg.isUser) "You" else "PhotoLens AI"}: ${msg.content}"
     }
 
     override fun onCleared() {
         super.onCleared()
         voiceToTextParser.destroy()
-        liteRtLmManager.endChatSessionAsync()
+        chatToken?.let { liteRtLmManager.endChatSessionAsync(it) }
     }
 }

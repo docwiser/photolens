@@ -20,10 +20,7 @@ class VoiceToTextParser @Inject constructor(
     private val _state = MutableStateFlow(VoiceToTextParserState())
     val state = _state.asStateFlow()
 
-    // FIX: Keep a nullable reference so we can destroy and recreate the recognizer safely.
-    // SpeechRecognizer is tied to the thread it is created on and must be destroyed when
-    // no longer needed. Previously it was created once and never destroyed, which causes
-    // a leaked listener and potential ANRs on devices that enforce a single active recognizer.
+    // Created lazily and destroyed when the chat screen leaves, so no listener leaks.
     private var recognizer: SpeechRecognizer? = null
 
     private fun getOrCreateRecognizer(): SpeechRecognizer {
@@ -33,13 +30,12 @@ class VoiceToTextParser @Inject constructor(
         }
     }
 
-    fun startListening(languageCode: String = "en-US") {
-        _state.update { VoiceToTextParserState(isSpeaking = true) }
-
+    fun startListening(languageCode: String = java.util.Locale.getDefault().toLanguageTag()) {
         if (!SpeechRecognizer.isRecognitionAvailable(app)) {
-            _state.update { it.copy(error = "Speech recognition is not available") }
+            _state.update { VoiceToTextParserState(error = "Speech recognition is not available on this device") }
             return
         }
+        _state.update { VoiceToTextParserState(isSpeaking = true) }
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -54,16 +50,7 @@ class VoiceToTextParser @Inject constructor(
         recognizer?.stopListening()
     }
 
-    /**
-     * FIX: Destroy the underlying SpeechRecognizer. Call this from a DisposableEffect
-     * in AskScreen so the native recognizer is released when the composable leaves
-     * the composition (e.g. back-press, process recreation).
-     *
-     * Example usage in AskScreen:
-     *   DisposableEffect(Unit) {
-     *       onDispose { viewModel.destroyVoiceParser() }
-     *   }
-     */
+    /** Releases the native recognizer. */
     fun destroy() {
         recognizer?.destroy()
         recognizer = null
@@ -86,7 +73,13 @@ class VoiceToTextParser @Inject constructor(
 
     override fun onError(error: Int) {
         if (error == SpeechRecognizer.ERROR_CLIENT) return
-        _state.update { it.copy(error = "Error: $error", isSpeaking = false) }
+        val message = when (error) {
+            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Didn't catch that. Try again."
+            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Voice typing needs a network connection on this device."
+            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission is required."
+            else -> "Voice typing failed (code $error)."
+        }
+        _state.update { it.copy(error = message, isSpeaking = false) }
     }
 
     override fun onResults(results: Bundle?) {

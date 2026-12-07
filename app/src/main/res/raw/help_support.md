@@ -20,9 +20,7 @@ PhotoLens is built and maintained by one person, and that person reads every sin
 
 ### Getting Started
 
-{(What is PhotoLens and who is it for?)(PhotoLens is an accessible photo gallery application designed for people who are blind or have low vision. It uses on-device artificial intelligence to generate natural language descriptions of your photographs — so you can understand what is in your images independently, without relying on anyone else.
-
-That said, anyone who wants to understand the content of their photos through spoken or readable descriptions will find PhotoLens useful. Accessibility is the foundation, but the app is open to everyone.)}
+{(What is PhotoLens?)(PhotoLens is a photo gallery with on-device AI. It shows your photos and videos, organises them into albums and smart collections, and can describe photos, read text in them and answer questions about them — all without an internet connection once a model is downloaded.)}
 
 {(Do I need to create an account to use PhotoLens?)(No. PhotoLens requires no account, no registration, and no sign-in of any kind. You install the app, open it, and it works. No email address, no password, no personal information is needed to access any feature.)}
 
@@ -38,13 +36,13 @@ This was a deliberate design decision, built from personal experience. PhotoLens
 
 ### Photo Descriptions
 
-{(How do photo descriptions work?)(When you open a photo and tap the Generate Description button, PhotoLens passes the image to the Gemma 4 AI model running directly on your device. The model analyzes the photo — its subjects, composition, atmosphere, mood, and context — and produces a natural language description that is displayed and read aloud by your screen reader.
+{(How do photo descriptions work?)(When you open a photo and tap the Generate Description button, PhotoLens passes the image to the Gemma 4 AI model running directly on your device. The model analyzes the photo — its subjects, composition, atmosphere, mood, and context — and produces a natural language description that appears under the photo.
 
 Everything happens on your device. The photo never leaves your phone. No network request is made. The description is generated entirely from local computation on your device's GPU or NPU.)}
 
 {(How do I generate a description for a photo?)(There are two ways:
 
-Manual generation: Open any photo in your gallery and activate the Generate Description button. The description will appear and be announced by your screen reader within a few seconds.
+Manual generation: Open any photo in your gallery and activate the Generate Description button. The description appears as it is written, usually within a few seconds.
 
 Auto-generation: If you enable auto-generation in the app settings, PhotoLens will automatically attempt to describe photos as you browse through your gallery, without needing to press a button each time.
 
@@ -56,17 +54,11 @@ If a description does not seem right, tap the Regenerate button to request a new
 
 If a particular type of photo consistently produces poor descriptions, please contact me at info@susantswain.com or via WhatsApp. Specific examples help me understand where the model needs improvement.)}
 
-{(What is Thinking Mode?)(Thinking Mode shows you the AI model's chain-of-thought reasoning before it produces the final description. Instead of jumping straight to a result, the model works through what it sees — identifying elements, considering the context, weighing what it observes — and then delivers its conclusion.
-
-This can be useful if you want to understand how a description was reached, or if you want more detail about the reasoning behind a particular result. You can enable or disable Thinking Mode in the app settings.)}
-
 {(Can PhotoLens describe photos of text, documents, or handwriting?)(Yes. The Gemma 4 model is multimodal and capable of reading and describing text visible within images, including printed documents, signs, labels, and in many cases handwritten text.
 
 Results will vary depending on image quality, font clarity, angle, and lighting. For best results with document-style photos, try to capture the image straight-on with even lighting and minimal glare.)}
 
-{(How long does it take to generate a description?)(Generation time depends on your device's hardware — specifically the GPU or NPU available for inference. On modern mid-range to flagship Android devices, descriptions typically generate within a few seconds. On older or lower-spec devices, it may take longer.
-
-Thinking Mode will add some additional time before the final description is produced, as the model works through its reasoning steps first.)}
+{(How long does it take to generate a description?)(Generation time depends on your device's hardware — specifically the GPU or NPU available for inference. On modern mid-range to flagship Android devices, descriptions typically generate within a few seconds. On older or lower-spec devices, it may take longer.)}
 
 {(Why is description quality different for different photos?)(Several factors affect description quality:
 
@@ -94,54 +86,21 @@ This is not just a policy promise. It is a technical reality. PhotoLens contains
 
 What happens on your device stays on your device.)}
 
-{(What permissions does PhotoLens request and why?)(PhotoLens requests only one permission:
+{(What permissions does PhotoLens request and why?)(Photos and videos — to show your gallery. On Android 14 and later you can allow all photos or only the ones you choose.
 
-READ_MEDIA_IMAGES (or READ_EXTERNAL_STORAGE on older Android versions) — this allows the app to read photos from your device's gallery so they can be displayed and described.
+Microphone — only if you use voice typing in the chat. It is requested the first time you tap the microphone.
 
-This permission is used only to read image files for display and description. The app does not write to, modify, delete, or export your photos.
+Notifications — to show model download progress.
 
-PhotoLens does not request access to your location, microphone, camera, contacts, clipboard, or any other sensitive system resource.)}
+Internet — only to download AI models. Your photos are never uploaded.
+
+When you delete, move or rename photos that belong to another app, Android asks you to confirm each change.)}
 
 {(Can I use PhotoLens to describe photos of sensitive documents?)(Yes, and this is one of the reasons on-device processing matters so much.
 
 Many people photograph their mail, prescriptions, medical results, financial documents, and other sensitive materials because it is a practical way to access printed information. With PhotoLens, you can describe those images without sending them to any external server. Everything stays on your device.
 
 Please ensure your device itself is secured with a strong lock screen and encryption, as the security of your photos ultimately depends on the security of your device.)}
-
----
-
-### Accessibility
-
-{(Is PhotoLens fully compatible with TalkBack?)(Yes. TalkBack compatibility is not an afterthought in PhotoLens — it is the primary design target.
-
-Every screen in the app is built for TalkBack navigation first. Every interactive element has a meaningful semantic label. Navigation is linear and predictable. Focus management is automatic: when a description is generated, focus moves directly to the description output so you do not have to hunt for it. Status updates and error messages are announced without requiring navigation.
-
-If you find anything in the app that TalkBack does not announce correctly, or that behaves unexpectedly with your screen reader, please report it immediately. Accessibility failures are treated as critical bugs, not minor issues.)}
-
-{(TalkBack is not announcing something correctly. What should I do?)(Please contact me directly and describe the issue as specifically as you can:
-
-- Which screen were you on?
-- Which element was not announced, or what was announced incorrectly?
-- What did you expect to hear?
-- Which version of Android and TalkBack are you using?
-
-You can reach me via email at info@susantswain.com, or more quickly via WhatsApp or Telegram. Accessibility bugs are treated as the highest priority. I will work to fix them as fast as possible.)}
-
-{(Does PhotoLens follow any accessibility standards?)(Yes. PhotoLens is designed in accordance with WCAG 2.1 (Web Content Accessibility Guidelines), with a sincere goal of meeting Level AA compliance across all features.
-
-This includes:
-
-- Meaningful labels for all interactive elements
-- High contrast ratios throughout the interface
-- Generous touch target sizes
-- Predictable and consistent navigation patterns
-- Screen reader announcements for all dynamic content changes
-
-Accessibility standards are treated as requirements, not recommendations.)}
-
-{(Can I use PhotoLens with accessibility services other than TalkBack?)(PhotoLens is primarily tested and optimized for TalkBack, which is the standard Android screen reader. Compatibility with other Android accessibility services — such as Switch Access, Voice Access, or third-party screen readers — is intended but may not be fully verified across all configurations.
-
-If you use a different accessibility service and encounter issues, please report them. Feedback from users with different assistive technology setups directly improves the app.)}
 
 ---
 
@@ -193,23 +152,13 @@ WhatsApp or Telegram is the fastest way to get a response for technical issues.)
 
 Screenshots or screen recordings shared via WhatsApp or Telegram are especially helpful for visual or layout issues.)}
 
-{(How do I suggest a new feature or accessibility improvement?)(I genuinely welcome feature suggestions — especially accessibility-related ones. You can send suggestions through email, WhatsApp, or Telegram. There is no formal process. Just describe what you would find useful and why.
+{(How do I suggest a new feature?)(I welcome feature suggestions. You can send them through email, WhatsApp, or Telegram. There is no formal process. Just describe what you would find useful and why.
 
 Every suggestion is read. Many of the improvements in PhotoLens have come directly from user feedback.)}
 
 {(How will I know when there is an update?)(Updates are distributed through the Google Play Store. Enabling automatic updates for PhotoLens in your Play Store settings is the easiest way to ensure you always have the latest version.
 
-Significant updates — especially those adding new accessibility features or improving description quality — may also be announced through support channels.)}
-
----
-
-## Accessibility Feedback
-
-PhotoLens is built with accessibility as its core purpose, not a side feature. If anything in the app does not work the way it should for your screen reader, your assistive technology, or your accessibility needs — please tell me.
-
-Accessibility feedback is not treated as a feature request. It is treated as a bug report. It goes to the top of the priority list.
-
-You are not asking for a favour when you report an accessibility issue. You are helping make the app better for everyone who depends on it.
+Significant updates may also be announced through support channels.)}
 
 ---
 

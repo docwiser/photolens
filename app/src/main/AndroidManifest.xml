@@ -2,54 +2,44 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Storage permissions -->
+    <!-- Media read access (scoped storage). Writes to other apps' media go through
+         MediaStore consent dialogs, so no broad storage permission is needed. -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
-    <uses-permission android:name="android.permission.ACCESS_MEDIA_LOCATION" />
-    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
-
-    <!-- Audio permission for voice typing -->
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
-
-    <!-- Internet for model download -->
-    <uses-permission android:name="android.permission.INTERNET" />
-
-    <!-- Security -->
-    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
-
-    <!-- Legacy Storage for move/rename on older APIs -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <!-- Android 14+ partial ("selected photos") access -->
+    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
 
-    <!-- Vibration feedback -->
-    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Voice typing in chat -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
-    <!-- Notifications for model download progress -->
+    <!-- Model download -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-
-    <!-- Foreground service for model download -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
-    <queries>
-        <intent>
-            <action android:name="android.intent.action.TTS_SERVICE" />
-        </intent>
-    </queries>
+    <!-- Vault unlock -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+
+    <!-- Haptic feedback -->
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <application
         android:name=".PhotoLensApp"
         android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:requestLegacyExternalStorage="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.PhotoLens"
         android:hardwareAccelerated="true"
-        android:largeHeap="true">
+        tools:targetApi="31">
 
         <!-- LiteRT-LM GPU backend native libraries -->
         <uses-native-library android:name="libvndksupport.so" android:required="false"/>
@@ -66,6 +56,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
                 <data android:mimeType="image/*" />
             </intent-filter>
             <intent-filter>
@@ -78,16 +69,6 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="image/*" />
             </intent-filter>
-
-            <!-- App Links auto-verify for photolens.susantswain.com -->
-            <intent-filter android:autoVerify="true">
-                <action android:name="android.intent.action.VIEW" />
-                <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="http" />
-                <data android:scheme="https" />
-                <data android:host="photolens.susantswain.com" />
-            </intent-filter>
         </activity>
 
         <!-- Model Download Service -->
@@ -95,25 +76,6 @@
             android:name=".data.local.ModelDownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
-
-        <!-- Accessibility Service -->
-        <service
-            android:name=".services.PhotoLensAccessibilityService"
-            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
-            android:exported="true">
-            <intent-filter>
-                <action android:name="android.accessibilityservice.AccessibilityService" />
-            </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/accessibility_service_config" />
-        </service>
-
-        <!-- Accessibility Analysis Overlay BottomSheet -->
-        <activity
-            android:name=".ui.PhotoLensAccessibilityActivity"
-            android:theme="@style/Theme.PhotoLens.AccessibilityOverlay"
-            android:exported="false" />
 
         <provider
             android:name="androidx.core.content.FileProvider"

@@ -233,7 +233,7 @@ fun RenderElement(element: MdElement) {
                     4 -> MaterialTheme.typography.titleLarge
                     else -> MaterialTheme.typography.titleMedium
                 }.copy(fontWeight = FontWeight.Bold),
-                modifier = Modifier.padding(vertical = 8.dp).semantics { heading() }
+                modifier = Modifier.padding(vertical = 8.dp)
             )
         }
 

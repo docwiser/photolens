@@ -1,16 +1,17 @@
 [versions]
-agp = "9.3.0-alpha04"
-biometric = "1.4.0-alpha07"
+agp = "9.5.3"
+biometric = "1.4.0"
 coil = "2.7.0"
+litertlm = "0.11.0"
 coroutines = "1.11.0"
 exifinterface = "1.4.2"
 hiltAndroid = "2.59.2"
-hiltNavigationCompose = "1.4.0-beta01"
+hiltNavigationCompose = "1.4.0"
 kotlin = "2.3.21"
 ksp = "2.3.7"
-lifecycleRuntimeKtx = "2.11.0-beta01"
-lifecycleViewmodelCompose = "2.11.0-beta01"
-navigationCompose = "2.10.0-alpha04"
+lifecycleRuntimeKtx = "2.11.1"
+lifecycleViewmodelCompose = "2.11.1"
+navigationCompose = "2.10.2"
 okhttp = "5.3.2"
 ossLicenses = "17.5.1"
 ossLicensesPlugin = "0.12.0"
@@ -21,8 +22,8 @@ accompanist-permissions = "com.google.accompanist:accompanist-permissions:0.37.3
 androidx-activity-compose = "androidx.activity:activity-compose:1.13.0"
 androidx-biometric = { module = "androidx.biometric:biometric", version.ref = "biometric" }
 androidx-compose-bom = "androidx.compose:compose-bom:2026.05.00"
-androidx-core-ktx = "androidx.core:core-ktx:1.19.0-alpha02"
-androidx-datastore-preferences = "androidx.datastore:datastore-preferences:1.3.0-alpha09"
+androidx-core-ktx = "androidx.core:core-ktx:1.19.1"
+androidx-datastore-preferences = "androidx.datastore:datastore-preferences:1.3.0"
 androidx-exifinterface = { module = "androidx.exifinterface:exifinterface", version.ref = "exifinterface" }
 androidx-hilt-navigation-compose = { module = "androidx.hilt:hilt-navigation-compose", version.ref = "hiltNavigationCompose" }
 androidx-lifecycle-runtime-compose = { module = "androidx.lifecycle:lifecycle-runtime-compose", version.ref = "lifecycleViewmodelCompose" }
@@ -40,6 +41,11 @@ androidx-ui-test-manifest = { module = "androidx.compose.ui:ui-test-manifest" }
 androidx-ui-tooling = { module = "androidx.compose.ui:ui-tooling" }
 androidx-ui-tooling-preview = { module = "androidx.compose.ui:ui-tooling-preview" }
 coil-compose = { module = "io.coil-kt:coil-compose", version.ref = "coil" }
+coil-video = { module = "io.coil-kt:coil-video", version.ref = "coil" }
+litertlm-android = { module = "com.google.ai.edge.litertlm:litertlm-android", version.ref = "litertlm" }
+junit = "junit:junit:4.13.2"
+org-json = "org.json:json:20250517"
+kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
 google-oss-licenses = { module = "com.google.android.gms:play-services-oss-licenses", version.ref = "ossLicenses" }
 hilt-android = { module = "com.google.dagger:hilt-android", version.ref = "hiltAndroid" }
 hilt-compiler = { module = "com.google.dagger:hilt-android-compiler", version.ref = "hiltAndroid" }
@@ -50,7 +56,5 @@ oss-licenses-plugin = { module = "com.google.android.gms:oss-licenses-plugin", v
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
 hilt-android = { id = "com.google.dagger.hilt.android", version.ref = "hiltAndroid" }
-kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
 ksp = { id = "com.google.devtools.ksp", version.ref = "ksp" }
-oss-licenses = { id = "com.google.android.gms.oss-licenses-plugin", version.ref = "ossLicensesPlugin" }

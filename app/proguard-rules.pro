@@ -1,8 +1,8 @@
 # ============================================================
 # PhotoLens ProGuard rules
-# isMinifyEnabled is currently false for release. These rules
-# are here so that enabling minification in future never
-# silently breaks production.
+# Release builds use R8 (isMinifyEnabled = true). Most AndroidX,
+# Hilt, Room and Coil artifacts ship their own consumer rules, so
+# only what reflection/JNI needs is kept here.
 # ============================================================
 
 # ── Keep line numbers for crash reporting ───────────────────
@@ -13,25 +13,6 @@
 -keep class kotlin.Metadata { *; }
 -keepclassmembers class **$WhenMappings { *; }
 -keepclassmembers class kotlin.jvm.internal.DefaultConstructorMarker { *; }
-
-# ── Hilt / Dagger ───────────────────────────────────────────
--keep class dagger.hilt.** { *; }
--keep @dagger.hilt.android.lifecycle.HiltViewModel class * { *; }
--keepclassmembers class * {
-    @javax.inject.Inject <fields>;
-    @javax.inject.Inject <init>(...);
-}
-
-# ── Room ────────────────────────────────────────────────────
--keep class * extends androidx.room.RoomDatabase { *; }
--keep @androidx.room.Entity class * { *; }
--keep @androidx.room.Dao interface * { *; }
--keepclassmembers class * {
-    @androidx.room.Query <methods>;
-    @androidx.room.Insert <methods>;
-    @androidx.room.Update <methods>;
-    @androidx.room.Delete <methods>;
-}
 
 # ── LiteRT-LM (Google AI Edge) ──────────────────────────────
 # Keep all public API classes and JNI entry points so the
@@ -48,26 +29,16 @@
 }
 
 # ── PhotoLens data models ────────────────────────────────────
--keep class com.photolens.data.model.** { *; }
--keep class com.photolens.data.local.PhotoDescriptionEntity { *; }
+# Enums are stored by name in DataStore (safeEnum / valueOf).
+-keepclassmembers enum com.photolens.data.model.** { *; }
 
-# ── Coil ────────────────────────────────────────────────────
--keep class coil.** { *; }
 
 # ── OkHttp ──────────────────────────────────────────────────
 -dontwarn okhttp3.**
--keep class okhttp3.** { *; }
--keepclassmembers class okhttp3.** { *; }
 -dontwarn okio.**
 
 # ── OSS Licenses ────────────────────────────────────────────
 -keep class com.google.android.gms.oss.licenses.** { *; }
-
-# ── DataStore / Preferences ─────────────────────────────────
--keep class androidx.datastore.** { *; }
-
-# ── Accompanist ─────────────────────────────────────────────
--keep class com.google.accompanist.** { *; }
 
 # ── Suppress warnings from transitive deps ──────────────────
 -dontwarn java.lang.invoke.**

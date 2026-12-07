@@ -17,64 +17,55 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 
 private data class OnboardingPage(
     val title: String,
     val description: String,
-    val imageUrl: String? = null,
-    val icon: ImageVector? = null,
+    val icon: ImageVector,
     val features: List<String> = emptyList()
 )
 
 private val pages = listOf(
     OnboardingPage(
         title = "Welcome to PhotoLens",
-        description = "Your intelligent, offline AI photo gallery — designed to describe your world and make every memory accessible to everyone.",
-        imageUrl = "https://photolens.susantswain.com/photolens.png"
+        description = "Your AI-assisted photo gallery. Everything runs on your device, so your photos never leave your phone.",
+        icon = Icons.Default.PhotoLibrary
     ),
     OnboardingPage(
-        title = "Your Smart Gallery",
-        description = "Browse all your photos in a beautiful gallery. PhotoLens automatically organises them into smart AI collections based on scenes, moods, and categories.",
+        title = "Your smart gallery",
+        description = "Browse your photos and videos. PhotoLens sorts them into smart collections by scene and category.",
         icon = Icons.Default.Collections,
         features = listOf(
             "Grid and list views",
-            "Smart AI-powered collections",
-            "Albums, favourites & secure vault",
-            "Powerful search and filter"
+            "Smart collections",
+            "Albums, favourites and a private vault",
+            "Search and filters"
         )
     ),
     OnboardingPage(
-        title = "AI That Sees for You",
-        description = "PhotoLens runs a powerful AI model entirely on your device — no internet needed — to describe every photo in natural language, in your chosen language.",
+        title = "On-device AI",
+        description = "Download an AI model once, then describe photos, find text and organise your library offline.",
         icon = Icons.Default.AutoAwesome,
         features = listOf(
-            "Fully offline AI descriptions",
-            "50+ languages supported",
-            "Brief, balanced, or detailed mode",
-            "Auto-describe as you scroll"
+            "Works offline",
+            "Descriptions in many languages",
+            "Brief, balanced or detailed descriptions",
+            "Text recognition in one tap"
         )
     ),
     OnboardingPage(
-        title = "Ask, Read & Listen",
-        description = "Tap any photo to ask the AI questions about it, extract visible text in one tap, or have descriptions read aloud — perfect for eyes-free use.",
+        title = "Ask about your photos",
+        description = "Chat with the AI about one or several photos. Ask what's in them, compare them or get ideas.",
         icon = Icons.Default.QuestionAnswer,
         features = listOf(
-            "Natural language Q&A about photos",
-            "One-tap OCR text extraction",
-            "Text-to-speech reader",
-            "Voice input support"
+            "Chat about up to 5 photos at once",
+            "Voice input",
+            "Copy or share answers"
         )
-    ),
-    OnboardingPage(
-        title = "Made with love by Susant Swain",
-        description = "Hi, I'm Susant — a developer passionate about making technology accessible to everyone. PhotoLens is free and open to all. I hope it helps you see the world more clearly.",
-        imageUrl = "https://storage.susantswain.com/photos/susant-photo.jpg"
     )
 )
 
@@ -174,14 +165,7 @@ private fun PageContent(page: OnboardingPage) {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
-        when {
-            page.imageUrl != null -> AsyncImage(
-                model = page.imageUrl,
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.size(120.dp).clip(CircleShape)
-            )
-            page.icon != null -> Box(
+        Box(
                 Modifier
                     .size(100.dp)
                     .clip(RoundedCornerShape(24.dp))
@@ -195,7 +179,6 @@ private fun PageContent(page: OnboardingPage) {
                     tint = MaterialTheme.colorScheme.onPrimaryContainer
                 )
             }
-        }
 
         Spacer(Modifier.height(28.dp))
 

@@ -1,22 +1,23 @@
 package com.photolens.data.local
 
 import android.content.Context
-import android.net.Uri
-import android.os.ParcelFileDescriptor
+import android.util.Log
 import com.google.ai.edge.litertlm.*
-import com.photolens.data.local.adapters.*
-import com.photolens.data.model.Backend as AppBackend
+import com.photolens.data.local.adapters.GemmaAdapter
+import com.photolens.data.local.adapters.ModelAdapter
+import com.photolens.data.model.AppSettings
 import com.photolens.data.model.JsonModel
 import com.photolens.data.model.ResponseLength
+import com.photolens.util.currentModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
+import com.photolens.data.model.Backend as AppBackend
 
 data class StreamResult(
     val text: String = "",
@@ -29,21 +30,25 @@ data class AnalysisResult(
     val thoughts: String? = null
 )
 
+/** An image to attach to a chat turn. [key] identifies the photo so it is attached only once. */
+data class ChatImage(val key: String, val path: String)
+
+/** The chat session this caller owned was ended or taken over by another screen. */
+class ChatSessionLostException : IllegalStateException("The chat session was closed. Please try again.")
+
+/** No model file is available for the selected model. */
+class ModelNotDownloadedException : IllegalStateException("No AI model is downloaded. Download one in Settings → AI Models.")
+
 /**
- * Gemma 4 / LiteRT-LM constraint: only ONE Conversation may exist at a time on a given Engine.
- * Creating a second Conversation while the first is still open throws an error from the native layer.
+ * Owns the LiteRT-LM engine and its single Conversation.
  *
- * Architecture we use here:
- *   - A single nullable [activeSession] slot protected by [sessionMutex].
- *   - A [SessionMode] tag so we know what the current session is configured for.
- *   - Before creating any new Conversation we always close the existing one first.
- *   - [analyzePhoto] switches to DESCRIPTION mode, runs, then either:
- *       a) keeps the session open for the next description (if no chat session is needed), or
- *       b) is superseded by [prepareChatSession] which switches to CHAT mode.
- *   - [prepareChatSession] switches to CHAT mode; background description requests wait on
- *     the mutex and will get the session back once chat ends via [endChatSession].
- *   - [endChatSession] closes the CHAT session and re-opens a DESCRIPTION session so
- *     background generation can resume immediately when the user leaves AskScreen.
+ * LiteRT-LM allows only one Conversation per Engine at a time, so:
+ *  - The engine is created lazily on first use (not at app launch) and can be released under memory pressure.
+ *  - A chat screen claims the engine with [prepareChatSession], which returns a token. While a chat owns it,
+ *    description/OCR/classification requests *wait* (they don't fail) and resume once the chat ends.
+ *  - [endChatSession] only acts if the token is still current, so a late cleanup from a destroyed screen can
+ *    never close a newer screen's chat.
+ *  - Description-style requests each get a fresh, short-lived Conversation so no context leaks between photos.
  */
 @Singleton
 class LiteRtLmManager @Inject constructor(
@@ -53,26 +58,27 @@ class LiteRtLmManager @Inject constructor(
     private val managerScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     // ── Engine ────────────────────────────────────────────────────────────────
-    private var engine: Engine? = null
+    @Volatile private var engine: Engine? = null
+    @Volatile private var engineModelId: String? = null
     private val initMutex = Mutex()
-    @Volatile private var isInitialized = false
 
-    // ── Single session slot ───────────────────────────────────────────────────
-    private enum class SessionMode { NONE, DESCRIPTION, CHAT }
-
-    private var activeSession: Conversation? = null
-    private var sessionMode: SessionMode = SessionMode.NONE
-    private var chatMessageCount = 0
-
-    /**
-     * ONE mutex governs the entire session lifecycle.
-     * No two callers can create, use, or close the session concurrently.
-     */
+    // ── Session ───────────────────────────────────────────────────────────────
+    /** Guards [activeSession] and everything that talks to the native conversation. */
     private val sessionMutex = Mutex()
+    private var activeSession: Conversation? = null
 
-    // ── Tool set for photo analysis ───────────────────────────────────────────
+    private val tokenCounter = AtomicLong(0)
+    private val chatOwner = MutableStateFlow<Long?>(null)
+    /** True while a chat screen owns the engine. Description work pauses and resumes afterwards. */
+    val chatActive: StateFlow<Boolean> = chatOwner.map { it != null }.stateIn(managerScope, SharingStarted.Eagerly, false)
+    private val sentImages = mutableSetOf<String>()
+
+    // ── Tool set for photo classification ─────────────────────────────────────
     private class PhotoAnalysisToolSet : ToolSet {
-        @Tool(description = "Provides detailed structured analysis of a photo to categorize it.")
+        /** Arguments of the most recent call, captured here because automatic tool calling may consume them. */
+        @Volatile var lastArgs: Map<String, Any?>? = null
+
+        @Tool(description = "Provides structured analysis of a photo to categorize it.")
         fun analyze_photo(
             @ToolParam(description = "List of categories. Allowed: Nature, People, Food, Documents, Travel, Architecture, Pets, Sports, Other.")
             categories: List<String>,
@@ -82,355 +88,325 @@ class LiteRtLmManager @Inject constructor(
             mood: String,
             @ToolParam(description = "Brief technical quality assessment (e.g., well-lit, blurry, sharp, overexposed).")
             technicalQuality: String,
-            @ToolParam(description = "Optional description if needed.")
+            @ToolParam(description = "Optional short description.")
             description: String? = null
-        ): Map<String, String> = mapOf("status" to "success")
+        ): Map<String, String> {
+            lastArgs = mapOf(
+                "categories" to categories, "tags" to tags, "mood" to mood,
+                "technicalQuality" to technicalQuality, "description" to description
+            )
+            return mapOf("status" to "success")
+        }
     }
 
-    private fun getAdapter(model: JsonModel): ModelAdapter = GemmaAdapter()
+    private fun adapterFor(@Suppress("UNUSED_PARAMETER") model: JsonModel): ModelAdapter = GemmaAdapter()
 
     // ── Initialisation ────────────────────────────────────────────────────────
 
+    fun isReady() = engine != null
+
     @OptIn(ExperimentalApi::class)
-    suspend fun initialize(settings: com.photolens.data.model.AppSettings) {
-        if (isInitialized) return
-
+    suspend fun initialize(settings: AppSettings) {
+        if (engine != null) return
         initMutex.withLock {
-            if (isInitialized) return@withLock
-
-            val models = com.photolens.util.loadModels(context)
-            val currentModel = models.find { it.id == settings.currentModelId } ?: models.first()
-
-            if (!ModelDownloadService.isModelDownloaded(context, currentModel.filename)) {
-                throw IllegalStateException("Model file not found or incomplete")
-            }
-            val modelFile = ModelDownloadService.getModelFile(context, currentModel.filename)
-
-            try {
-                withContext(Dispatchers.IO) {
-                    val preferredBackend = currentModel.preferredBackend.lowercase()
-                    val engineBackend = if (preferredBackend == "cpu") Backend.CPU()
-                    else when (settings.aiBackend) {
-                        AppBackend.GPU -> Backend.GPU()
-                        AppBackend.CPU -> Backend.CPU()
-                    }
-                    val visionBackend = if (currentModel.visionSupport) {
-                        if (preferredBackend == "cpu") Backend.CPU() else Backend.GPU()
-                    } else null
-
-                    ExperimentalFlags.enableSpeculativeDecoding = true
-
-                    val newEngine = Engine(
-                        EngineConfig(
-                            modelPath = modelFile.absolutePath,
-                            backend = engineBackend,
-                            visionBackend = visionBackend ?: engineBackend,
-                            cacheDir = context.cacheDir.path
-                        )
-                    )
-                    newEngine.initialize()
-                    engine = newEngine
-
-                    // Open the first (and only) session in DESCRIPTION mode.
-                    // No chat session exists yet; we create it lazily in prepareChatSession().
-                    openDescriptionSession(newEngine, currentModel, settings)
-                    isInitialized = true
-                }
-            } catch (e: Exception) {
-                isInitialized = false
-                throw e
-            }
-        }
-    }
-
-    // ── Session helpers (all must be called while already holding sessionMutex) ─
-
-    /**
-     * Close whatever session is currently open (if any) and open a new DESCRIPTION session.
-     * MUST be called inside sessionMutex.withLock { }.
-     */
-    private fun openDescriptionSession(
-        eng: Engine,
-        model: JsonModel,
-        settings: com.photolens.data.model.AppSettings,
-        includeTools: Boolean = false
-    ) {
-        activeSession?.close()
-        activeSession = null
-        sessionMode = SessionMode.NONE
-
-        val adapter = getAdapter(model)
-        val detailInstruction = if (settings.provideTechnicalDetails)
-            "\nInclude technical details like lighting, resolution, and quality when relevant." else ""
-        val systemInstruction = adapter.getSystemInstruction() +
-            "\nAlways respond in language code: ${settings.responseLanguage}." +
-            detailInstruction
-        val config = adapter.createConversationConfig(
-            samplerConfig = SamplerConfig(
-                topK = settings.topK,
-                topP = settings.topP.toDouble(),
-                temperature = settings.temperature.toDouble()
-            ),
-            systemInstruction = systemInstruction,
-            tools = if (includeTools && model.toolCall) listOf(tool(PhotoAnalysisToolSet())) else null
-        )
-        // Only one createConversation call happens at a time; the previous session
-        // was closed above before this line executes.
-        activeSession = eng.createConversation(config)
-        sessionMode = SessionMode.DESCRIPTION
-    }
-
-    /**
-     * Close whatever session is currently open and open a new CHAT session.
-     * MUST be called inside sessionMutex.withLock { }.
-     */
-    private fun openChatSession(
-        eng: Engine,
-        model: JsonModel,
-        settings: com.photolens.data.model.AppSettings
-    ) {
-        activeSession?.close()
-        activeSession = null
-        sessionMode = SessionMode.NONE
-        chatMessageCount = 0
-
-        val adapter = getAdapter(model)
-
-        val lengthInstruction = when (settings.responseLength) {
-            ResponseLength.BRIEF -> "Provide a brief, one-sentence answer."
-            ResponseLength.BALANCED -> "Provide a concise answer (under 3 sentences)."
-            ResponseLength.DETAILED -> "Provide a detailed, thorough answer."
-            ResponseLength.EXTREMELY_DETAILED -> "Provide an extremely comprehensive and exhaustive answer."
-        }
-        val detailInstruction = if (settings.provideTechnicalDetails)
-            "Include technical details like lighting, resolution, and quality if relevant." else ""
-
-        val config = adapter.createConversationConfig(
-            samplerConfig = SamplerConfig(
-                topK = settings.topK,
-                topP = settings.topP.toDouble(),
-                temperature = settings.temperature.toDouble()
-            ),
-            systemInstruction = """
-                You are a helpful visual assistant for blind or low-vision users.
-                Always respond in language code: ${settings.responseLanguage}.
-                $lengthInstruction
-                $detailInstruction
-                Answer accurately based on the visual evidence.
-            """.trimIndent()
-        )
-        activeSession = eng.createConversation(config)
-        sessionMode = SessionMode.CHAT
-    }
-
-    // ── Public API ────────────────────────────────────────────────────────────
-
-    private suspend fun ensureReady() {
-        if (isInitialized) return
-        initialize(settingsDataStore.settings.first())
-    }
-
-    /**
-     * Called by AskViewModel when the user opens AskScreen.
-     * Closes the current DESCRIPTION session and opens a CHAT session.
-     * Returns false only if the engine itself failed to initialise.
-     */
-    suspend fun prepareChatSession(settings: com.photolens.data.model.AppSettings): Boolean {
-        ensureReady()
-        val eng = engine ?: return false
-
-        val models = com.photolens.util.loadModels(context)
-        val currentModel = models.find { it.id == settings.currentModelId } ?: models.first()
-
-        sessionMutex.withLock {
-            // Close the description session (or any leftover chat session).
-            // This is the ONLY place a CHAT session is ever created.
-            openChatSession(eng, currentModel, settings)
-        }
-        return true
-    }
-
-    /**
-     * Called by AskViewModel.onCleared() when AskScreen is destroyed.
-     * Closes the CHAT session and re-opens a DESCRIPTION session so
-     * background photo description can resume without requiring a full re-init.
-     */
-    suspend fun endChatSession() {
-        val eng = engine ?: return
-        val settings = settingsDataStore.settings.first()
-        val models = com.photolens.util.loadModels(context)
-        val currentModel = models.find { it.id == settings.currentModelId } ?: models.first()
-
-        sessionMutex.withLock {
-            openDescriptionSession(eng, currentModel, settings)
-        }
-    }
-
-    fun endChatSessionAsync() {
-        managerScope.launch {
-            endChatSession()
-        }
-    }
-
-    /**
-     * Categorize and analyze a photo. Uses the DESCRIPTION session with classification tools registered.
-     */
-    suspend fun classifyPhoto(
-        photoUri: Uri,
-        model: JsonModel,
-        settings: com.photolens.data.model.AppSettings
-    ): AnalysisResult {
-        ensureReady()
-
-        return sessionMutex.withLock {
-            if (sessionMode != SessionMode.DESCRIPTION) {
-                throw IllegalStateException("Cannot run classifier while chat is active.")
-            }
-
-            val eng = engine ?: throw IllegalStateException("Engine not initialised.")
-
-            // Reset the session for each photo with categorization tools registered.
-            openDescriptionSession(eng, model, settings, includeTools = true)
-
-            val session = activeSession
-                ?: throw IllegalStateException("Description session not initialised.")
+            if (engine != null) return@withLock
+            val model = currentModel(context, settings.currentModelId)
+            if (!ModelDownloadService.isModelDownloaded(context, model.filename)) throw ModelNotDownloadedException()
+            val modelFile = ModelDownloadService.getModelFile(context, model.filename)
 
             withContext(Dispatchers.IO) {
-                var pfd: ParcelFileDescriptor? = null
-                try {
-                    val prompt = "Categorize this photo using the analyze_photo tool. Determine the categories, tags, mood, and technical quality."
-                    val imagePath = if (photoUri.scheme == "file") {
-                        photoUri.path ?: throw IllegalArgumentException("Invalid path")
-                    } else {
-                        pfd = context.contentResolver.openFileDescriptor(photoUri, "r")
-                            ?: throw IllegalArgumentException("Cannot open $photoUri")
-                        "/proc/self/fd/${pfd.fd}"
-                    }
+                val forceCpu = model.preferredBackend.equals("cpu", ignoreCase = true)
+                val backend = if (forceCpu || settings.aiBackend == AppBackend.CPU) Backend.CPU() else Backend.GPU()
+                ExperimentalFlags.enableSpeculativeDecoding = true
 
-                    val contents = Contents.of(*getAdapter(model).buildAnalysisContent(imagePath, prompt).toTypedArray())
-                    val response = session.sendMessage(contents)
-                    val processedText = getAdapter(model).processResponse(response.toString().trim(), response.toolCalls)
-                    AnalysisResult(processedText, null)
-                } finally {
-                    pfd?.close()
+                val newEngine = Engine(
+                    EngineConfig(
+                        modelPath = modelFile.absolutePath,
+                        backend = backend,
+                        // Follow the user's choice for vision too: forcing GPU breaks devices without OpenCL.
+                        visionBackend = if (model.visionSupport) backend else null,
+                        cacheDir = context.cacheDir.path
+                    )
+                )
+                try {
+                    newEngine.initialize()
+                } catch (e: Throwable) {
+                    runCatching { newEngine.close() }
+                    throw e
                 }
+                engine = newEngine
+                engineModelId = model.id
             }
         }
     }
 
+    private suspend fun ensureReady(settings: AppSettings): Engine {
+        engine?.let { return it }
+        initialize(settings)
+        return engine ?: throw IllegalStateException("AI engine failed to start.")
+    }
+
+    private fun samplerFor(settings: AppSettings) = SamplerConfig(
+        topK = settings.topK,
+        topP = settings.topP.toDouble(),
+        temperature = settings.temperature.toDouble()
+    )
+
+    private fun lengthInstruction(length: ResponseLength) = when (length) {
+        ResponseLength.BRIEF -> "Keep it brief: one or two sentences."
+        ResponseLength.BALANCED -> "Keep it concise: a short paragraph."
+        ResponseLength.DETAILED -> "Be detailed and thorough."
+        ResponseLength.EXTREMELY_DETAILED -> "Be extremely comprehensive and exhaustive."
+    }
+
+    /** Replaces the active conversation. Must hold [sessionMutex]. */
+    private fun openSession(eng: Engine, config: ConversationConfig): Conversation {
+        activeSession?.let { runCatching { it.close() } }
+        activeSession = null
+        return eng.createConversation(config).also { activeSession = it }
+    }
+
+    private fun closeSessionLocked() {
+        activeSession?.let { runCatching { it.close() } }
+        activeSession = null
+        sentImages.clear()
+    }
+
     /**
-     * Stream a question/answer turn. Uses the CHAT session.
-     * Will throw clearly if called without a prior prepareChatSession().
+     * Waits until no chat owns the engine, then runs [block] holding [sessionMutex].
+     * Re-checks under the lock so a chat that started in between is never interrupted.
+     */
+    private suspend fun <T> withDescriptionSlot(block: suspend () -> T): T {
+        while (true) {
+            chatOwner.first { it == null }
+            sessionMutex.lock()
+            if (chatOwner.value != null) {
+                sessionMutex.unlock()
+                continue
+            }
+            try {
+                return block()
+            } finally {
+                sessionMutex.unlock()
+            }
+        }
+    }
+
+    private fun descriptionConfig(model: JsonModel, settings: AppSettings, tools: List<ToolProvider>? = null): ConversationConfig {
+        val adapter = adapterFor(model)
+        val detail = if (settings.provideTechnicalDetails)
+            "\nInclude technical details such as lighting, composition and image quality when relevant." else ""
+        val system = adapter.getSystemInstruction() +
+            "\n${lengthInstruction(settings.responseLength)}" +
+            "\nAlways respond in the language with code: ${settings.responseLanguage}." + detail
+        return adapter.createConversationConfig(samplerFor(settings), system, tools)
+    }
+
+    // ── Chat ──────────────────────────────────────────────────────────────────
+
+    /**
+     * Claims the engine for a chat screen. Any previous chat is closed. Returns the token the
+     * caller must pass to [askQuestionStreaming], [resetChat] and [endChatSession].
+     * Throws [ModelNotDownloadedException] if no model is available.
+     */
+    suspend fun prepareChatSession(settings: AppSettings): Long {
+        val eng = ensureReady(settings)
+        val model = currentModel(context, settings.currentModelId)
+        val token = tokenCounter.incrementAndGet()
+        // Claim first so queued description work stops trying to take the slot.
+        chatOwner.value = token
+        sessionMutex.withLock {
+            if (chatOwner.value != token) throw ChatSessionLostException()
+            sentImages.clear()
+            openSession(eng, chatConfig(model, settings))
+        }
+        return token
+    }
+
+    private fun chatConfig(model: JsonModel, settings: AppSettings): ConversationConfig {
+        val detail = if (settings.provideTechnicalDetails)
+            "Include technical details like lighting, composition and quality when relevant." else ""
+        val system = """
+            You are a helpful assistant in a photo gallery app. The user shares photos and asks about them.
+            Answer accurately based on what is visible. If something cannot be determined from the photos, say so.
+            When several photos are attached, refer to them as Photo 1, Photo 2 and so on, in the order given.
+            ${lengthInstruction(settings.responseLength)}
+            $detail
+            Always respond in the language with code: ${settings.responseLanguage}.
+        """.trimIndent()
+        return adapterFor(model).createConversationConfig(samplerFor(settings), system)
+    }
+
+    /** Starts a fresh conversation for the same owner (e.g. after an error or "clear chat"). */
+    suspend fun resetChat(token: Long, settings: AppSettings) {
+        val eng = ensureReady(settings)
+        val model = currentModel(context, settings.currentModelId)
+        sessionMutex.withLock {
+            if (chatOwner.value != token) throw ChatSessionLostException()
+            sentImages.clear()
+            openSession(eng, chatConfig(model, settings))
+        }
+    }
+
+    /** Releases the engine from a chat screen. A stale token (a newer chat took over) is ignored. */
+    suspend fun endChatSession(token: Long) {
+        sessionMutex.withLock {
+            if (chatOwner.value != token) return
+            closeSessionLocked()
+            chatOwner.value = null
+        }
+    }
+
+    fun endChatSessionAsync(token: Long) {
+        managerScope.launch { endChatSession(token) }
+    }
+
+    /**
+     * Streams an answer. Images whose [ChatImage.key] were already attached in this conversation are
+     * not re-sent, so follow-up questions don't refill the context window with the same pixels.
+     * On failure the conversation is reset (the next question starts clean) and the error rethrown.
      */
     fun askQuestionStreaming(
-        photoUri: Uri,
+        token: Long,
+        images: List<ChatImage>,
         prompt: String,
-        settings: com.photolens.data.model.AppSettings,
-        includeThoughts: Boolean? = null
+        settings: AppSettings
     ): Flow<StreamResult> = flow {
-        ensureReady()
-
+        val eng = ensureReady(settings)
+        val model = currentModel(context, settings.currentModelId)
         sessionMutex.withLock {
-            if (sessionMode != SessionMode.CHAT) {
-                throw IllegalStateException("askQuestionStreaming called but session is not in CHAT mode. Call prepareChatSession first.")
-            }
-
-            val session = activeSession
-                ?: throw IllegalStateException("Chat session not initialised.")
-
-            var pfd: ParcelFileDescriptor? = null
+            if (chatOwner.value != token) throw ChatSessionLostException()
+            val session = activeSession ?: openSession(eng, chatConfig(model, settings))
+            val newImages = images.filter { it.key !in sentImages }
+            val contents = Contents.of(*adapterFor(model).buildAskContent(newImages.map { it.path }, prompt).toTypedArray())
             try {
-                val imagePath = if (photoUri.scheme == "file") {
-                    photoUri.path ?: throw IllegalArgumentException("Invalid path")
-                } else {
-                    pfd = context.contentResolver.openFileDescriptor(photoUri, "r")
-                        ?: throw IllegalArgumentException("Cannot open $photoUri")
-                    "/proc/self/fd/${pfd.fd}"
-                }
+                session.sendMessageAsync(contents).collect { message -> emit(StreamResult(message.toString())) }
+                sentImages += newImages.map { it.key }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Chat turn failed; resetting conversation", e)
+                sentImages.clear()
+                runCatching { openSession(eng, chatConfig(model, settings)) }
+                throw e
+            }
+            emit(StreamResult(isDone = true))
+        }
+    }.flowOn(Dispatchers.IO)
 
-                val lengthInstruction = when (settings.responseLength) {
-                    com.photolens.data.model.ResponseLength.BRIEF -> "Reply in one sentence only."
-                    com.photolens.data.model.ResponseLength.BALANCED -> "Reply concisely in under three sentences."
-                    com.photolens.data.model.ResponseLength.DETAILED -> "Reply with a detailed answer."
-                    com.photolens.data.model.ResponseLength.EXTREMELY_DETAILED -> "Reply with a comprehensive, exhaustive answer."
-                }
-                val effectivePrompt = "$prompt\n\n[$lengthInstruction Respond in language: ${settings.responseLanguage}.]"
-                val contents = Contents.of(
-                    Content.ImageFile(imagePath),
-                    Content.Text(effectivePrompt)
-                )
-                session.sendMessageAsync(contents).collect { message ->
-                    emit(StreamResult(message.toString(), null))
-                }
-                chatMessageCount++
-                emit(StreamResult(isDone = true))
+    // ── Description / OCR / classification ────────────────────────────────────
+
+    /**
+     * Streams a one-shot answer about a single image in a fresh conversation. Waits while a chat
+     * screen owns the engine.
+     */
+    fun streamDescription(imagePath: String, prompt: String, settings: AppSettings): Flow<StreamResult> = channelFlow {
+        val eng = ensureReady(settings)
+        val model = currentModel(context, settings.currentModelId)
+        withDescriptionSlot {
+            val session = openSession(eng, descriptionConfig(model, settings))
+            var finished = false
+            try {
+                val contents = Contents.of(*adapterFor(model).buildAnalysisContent(imagePath, prompt).toTypedArray())
+                session.sendMessageAsync(contents).collect { message -> send(StreamResult(message.toString())) }
+                finished = true
+                send(StreamResult(isDone = true))
             } finally {
-                pfd?.close()
+                // Stopped early (pre-empted or cancelled): halt native generation before closing.
+                if (!finished) runCatching { session.cancelProcess() }
+                closeSessionLocked()
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    /** Categorises a photo with the analyze_photo tool. Returns JSON with at least a `categories` array. */
+    suspend fun classifyPhoto(imagePath: String, settings: AppSettings): AnalysisResult = withContext(Dispatchers.IO) {
+        val eng = ensureReady(settings)
+        val model = currentModel(context, settings.currentModelId)
+        withDescriptionSlot {
+            val toolSet = PhotoAnalysisToolSet()
+            val tools = if (model.toolCall) listOf(tool(toolSet)) else null
+            val session = openSession(eng, descriptionConfig(model, settings, tools))
+            try {
+                val prompt = if (model.toolCall)
+                    "Categorize this photo using the analyze_photo tool. Determine the categories, tags, mood, and technical quality."
+                else
+                    "Categorize this photo. Reply only with JSON like {\"categories\":[...],\"tags\":[...],\"mood\":\"...\"}. " +
+                        "Allowed categories: Nature, People, Food, Documents, Travel, Architecture, Pets, Sports, Other."
+                val contents = Contents.of(*adapterFor(model).buildAnalysisContent(imagePath, prompt).toTypedArray())
+                val response = cancellableBlocking(session) { session.sendMessage(contents) }
+                val args: Map<*, *>? = toolSet.lastArgs
+                    ?: response.toolCalls.firstOrNull()?.arguments as? Map<*, *>
+                AnalysisResult(adapterFor(model).processResponse(response.toString(), args))
+            } finally {
+                closeSessionLocked()
             }
         }
     }
 
     /**
-     * Stream a one-shot prompt against the DESCRIPTION session (e.g. OCR, fallback descriptions).
-     * Safe to call from any context that is NOT in CHAT mode.
+     * Runs a blocking native call; if the coroutine is cancelled meanwhile, asks the conversation to
+     * stop so the call returns early instead of holding the engine.
      */
-    fun streamFromDescriptionSession(
-        photoUri: Uri,
-        prompt: String,
-        settings: com.photolens.data.model.AppSettings
-    ): Flow<StreamResult> = flow {
-        ensureReady()
+    private suspend fun <T> cancellableBlocking(session: Conversation, block: () -> T): T = coroutineScope {
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        val watcher = launch(Dispatchers.IO) {
+            try { awaitCancellation() } finally { if (!done.get()) runCatching { session.cancelProcess() } }
+        }
+        try {
+            block().also { ensureActive() }
+        } finally {
+            done.set(true)
+            watcher.cancel()
+        }
+    }
 
-        sessionMutex.withLock {
-            if (sessionMode != SessionMode.DESCRIPTION) {
-                throw IllegalStateException("Cannot use description session while chat is active.")
-            }
+    // ── Lifecycle ─────────────────────────────────────────────────────────────
 
-            val eng = engine ?: throw IllegalStateException("Engine not initialised.")
-            val models = com.photolens.util.loadModels(context)
-            val currentModel = models.find { it.id == settings.currentModelId } ?: models.first()
+    /** Rebuilds the engine with new settings (backend change) if it is loaded and idle. */
+    fun reinitialize() {
+        managerScope.launch {
+            if (engine == null) return@launch
+            shutdown()
+        }
+    }
 
-            openDescriptionSession(eng, currentModel, settings)
-
-            val session = activeSession ?: throw IllegalStateException("Description session not initialised.")
-
-            var pfd: ParcelFileDescriptor? = null
+    /** Frees the engine under memory pressure, unless a chat or request is using it. */
+    fun releaseIfIdle() {
+        managerScope.launch {
+            if (chatOwner.value != null) return@launch
+            if (!initMutex.tryLock()) return@launch
             try {
-                val imagePath = if (photoUri.scheme == "file") {
-                    photoUri.path ?: throw IllegalArgumentException("Invalid path")
-                } else {
-                    pfd = context.contentResolver.openFileDescriptor(photoUri, "r")
-                        ?: throw IllegalArgumentException("Cannot open $photoUri")
-                    "/proc/self/fd/${pfd.fd}"
+                if (!sessionMutex.tryLock()) return@launch
+                try {
+                    closeSessionLocked()
+                    engine?.let { runCatching { it.close() } }
+                    engine = null
+                    engineModelId = null
+                } finally {
+                    sessionMutex.unlock()
                 }
-
-                val contents = Contents.of(*getAdapter(currentModel).buildAnalysisContent(imagePath, prompt).toTypedArray())
-                session.sendMessageAsync(contents).collect { message ->
-                    emit(StreamResult(message.toString(), null))
-                }
-                emit(StreamResult(isDone = true))
             } finally {
-                pfd?.close()
+                initMutex.unlock()
             }
         }
     }
 
-    fun isReady() = isInitialized
-
-    /**
-     * Full teardown. Closes the active session and shuts down the engine.
-     * Called by ModelConfigViewModel when the user switches models.
-     */
+    /** Full teardown (model switch / delete). Any open chat is ended. */
     suspend fun shutdown() {
         initMutex.withLock {
             sessionMutex.withLock {
-                activeSession?.close()
-                activeSession = null
-                sessionMode = SessionMode.NONE
+                closeSessionLocked()
+                chatOwner.value = null
             }
-            engine?.close()
+            engine?.let { runCatching { it.close() } }
             engine = null
-            isInitialized = false
+            engineModelId = null
         }
     }
+
+    /** The model id the loaded engine was built from, or null if none is loaded. */
+    fun loadedModelId(): String? = engineModelId
+
+    companion object { private const val TAG = "LiteRtLmManager" }
 }

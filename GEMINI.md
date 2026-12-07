@@ -7,7 +7,8 @@
 
 ## UI Conventions
 - **Jetpack Compose**: All new UI should be built in Compose, following Material 3 guidelines.
-- **Accessibility**: Because this is an accessibility-first app, all `semantics` blocks must be meticulously maintained. Provide `contentDescription` for all meaningful images/icons, and use `heading()` for section titles.
+- **Content descriptions**: Give meaningful images and icon-only buttons a short `contentDescription`; decorative ones use `null`.
+- **Storage**: Never request broad storage access. Changes to other apps' media go through `MediaConsentBroker` (MediaStore consent dialogs).
 
 ## Adding Features
 - When adding a new model, update `models.json` and ensure a corresponding `ModelAdapter` is registered if it requires custom prompt parsing.

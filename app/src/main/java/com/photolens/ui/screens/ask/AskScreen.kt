@@ -7,7 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.foundation.background
@@ -23,10 +25,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Help
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -35,13 +40,6 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.CollectionInfo
-import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.collectionInfo
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
@@ -56,12 +54,10 @@ import com.google.accompanist.permissions.rememberPermissionState
 import com.google.accompanist.permissions.shouldShowRationale
 import com.photolens.ui.components.MarkdownBody
 import com.photolens.ui.components.parseMarkdown
-import com.photolens.ui.components.ReasoningBlock
-import com.photolens.ui.components.ReaderComponent
+import com.photolens.ui.Screen
+import com.photolens.ui.screens.home.MAX_CHAT_PHOTOS
 import com.photolens.ui.screens.home.NewPhotoBottomSheet
 import com.photolens.util.shareText
-import com.photolens.util.stripMarkdown
-import com.photolens.util.TtsManager
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -73,7 +69,6 @@ fun AskScreen(
     viewModel: AskViewModel = hiltViewModel()
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val settings by viewModel.settings.collectAsStateWithLifecycle()
     val scrollState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -84,22 +79,27 @@ fun AskScreen(
     val sheetState = rememberModalBottomSheetState()
 
     var showNewPhotoSheet by remember { mutableStateOf(false) }
-    var tempPhotoUri by remember { mutableStateOf<Uri?>(null) }
+    var cameraFilePath by rememberSaveable { mutableStateOf<String?>(null) }
 
-    // FIX: Destroy the SpeechRecognizer when this composable leaves composition.
-    // Previously the native recognizer was never destroyed, leaking an active
-    // RecognitionListener after back-navigation or Activity recreation.
     DisposableEffect(Unit) {
         onDispose { viewModel.destroyVoiceParser() }
     }
 
+    LaunchedEffect(uiState.voiceError) {
+        uiState.voiceError?.let { Toast.makeText(context, it, Toast.LENGTH_SHORT).show() }
+    }
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri: Uri? -> uri?.let { viewModel.addPhoto(it) } }
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? -> uri?.let(viewModel::addPickedPhoto) }
 
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
-    ) { success -> if (success) tempPhotoUri?.let { viewModel.addPhoto(it) } }
+    ) { success ->
+        val file = cameraFilePath?.let(::File)
+        cameraFilePath = null
+        if (file != null) { if (success) viewModel.addCapturedPhoto(file) else file.delete() }
+    }
 
     val lastMessageContent = uiState.messages.lastOrNull()?.content
     val messagesSize = uiState.messages.size
@@ -119,10 +119,10 @@ fun AskScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("AI Chat") },
+                title = { Text("Ask AI") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.Default.ArrowBack, contentDescription = "Back")
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
                 actions = {
@@ -136,7 +136,8 @@ fun AskScreen(
                                 showMenu = false
                                 val allText = viewModel.exportChat()
                                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("Chat Export", allText))
+                                clipboard.setPrimaryClip(ClipData.newPlainText("Chat", allText))
+                                Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
                             },
                             leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null) }
                         )
@@ -152,14 +153,9 @@ fun AskScreen(
                         )
                         HorizontalDivider()
                         DropdownMenuItem(
-                            text = { Text("About") },
-                            onClick = { showMenu = false; onNavigate("about") },
-                            leadingIcon = { Icon(Icons.Default.Info, contentDescription = null) }
-                        )
-                        DropdownMenuItem(
                             text = { Text("Help and Support") },
-                            onClick = { showMenu = false; onNavigate("help_support") },
-                            leadingIcon = { Icon(Icons.Default.Help, contentDescription = null) }
+                            onClick = { showMenu = false; onNavigate(Screen.HelpSupport.route) },
+                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.Help, contentDescription = null) }
                         )
                     }
                 }
@@ -175,6 +171,7 @@ fun AskScreen(
                 onClearInput = viewModel::clearInput,
                 onSend = viewModel::sendMessage,
                 onStop = viewModel::stopResponse,
+                canAddPhoto = uiState.photos.size < MAX_CHAT_PHOTOS,
                 onAddPhoto = { showNewPhotoSheet = true },
                 onMicClick = {
                     if (permissionState.status.isGranted) {
@@ -192,22 +189,22 @@ fun AskScreen(
         Box(modifier = Modifier.fillMaxSize().padding(padding)) {
             Column(modifier = Modifier.fillMaxSize()) {
                 // Photo strip
-                if (uiState.photoUris.isNotEmpty()) {
+                if (uiState.photos.isNotEmpty()) {
                     LazyRow(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         contentPadding = PaddingValues(horizontal = 4.dp)
                     ) {
-                        items(uiState.photoUris) { uri ->
+                        itemsIndexed(uiState.photos, key = { _, p -> p.id }) { i, photo ->
                             Box(modifier = Modifier.size(80.dp).clip(RoundedCornerShape(8.dp))) {
                                 AsyncImage(
-                                    model = uri,
-                                    contentDescription = "Included photo",
+                                    model = photo.uri,
+                                    contentDescription = "Photo ${i + 1}",
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
                                 )
                                 IconButton(
-                                    onClick = { viewModel.removePhoto(uri) },
+                                    onClick = { viewModel.removePhoto(photo) },
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
                                         .size(24.dp)
@@ -215,6 +212,14 @@ fun AskScreen(
                                         .padding(4.dp)
                                 ) {
                                     Icon(Icons.Default.Close, contentDescription = "Remove photo", modifier = Modifier.size(16.dp))
+                                }
+                                if (uiState.photos.size > 1) {
+                                    Text(
+                                        "${i + 1}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Color.White,
+                                        modifier = Modifier.align(Alignment.BottomStart).background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(topEnd = 6.dp)).padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
                                 }
                             }
                         }
@@ -226,29 +231,32 @@ fun AskScreen(
                     state = scrollState,
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 16.dp)
-                        .semantics {
-                            collectionInfo = CollectionInfo(rowCount = uiState.messages.size, columnCount = 1)
-                        },
+                        .padding(horizontal = 16.dp),
                     contentPadding = PaddingValues(vertical = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    if (uiState.messages.isEmpty() && uiState.isSessionReady) {
+                        item {
+                            Text(
+                                if (uiState.photos.isEmpty()) "Add a photo, then ask anything about it."
+                                else "Ask anything about ${if (uiState.photos.size == 1) "this photo" else "these ${uiState.photos.size} photos"}.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth().padding(top = 32.dp)
+                            )
+                        }
+                    }
                     itemsIndexed(uiState.messages) { index, message ->
                         ChatBubble(
                             message = message,
-                            index = index,
-                            total = uiState.messages.size,
-                            settings = settings,
-                            ttsManager = viewModel.ttsManager,
                             onCopy = {
                                 val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                clipboard.setPrimaryClip(ClipData.newPlainText("Chat Message", message.content))
+                                clipboard.setPrimaryClip(ClipData.newPlainText("Chat message", message.content))
+                                Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
                             },
                             onShare = { shareText(context, message.content) },
-                            onRegenerate = { viewModel.regenerateMessage(index) },
-                            onOpenSettings = { onNavigate("settings") },
-                            onSegmentChange = { viewModel.playPageSound() },
-                            enableAutoplay = settings.autoplayOnLoad && (index == uiState.messages.size - 1) && !message.isUser
+                            onRegenerate = { viewModel.regenerateMessage(index) }
                         )
                     }
                 }
@@ -258,28 +266,31 @@ fun AskScreen(
                 LinearProgressIndicator(modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth())
             }
 
-            // Session loading overlay
             if (!uiState.isSessionReady) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.9f))
+                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.95f))
                         .clickable(enabled = false) {},
                     contentAlignment = Alignment.Center
                 ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        // FIX: Mark this region as a live region so TalkBack announces
-                        // "Preparing AI Environment" without the user having to navigate to it.
-                        modifier = Modifier.semantics {
-                            liveRegion = LiveRegionMode.Polite
-                            contentDescription = "Preparing AI Environment. Please wait."
+                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(32.dp)) {
+                        val error = uiState.setupError
+                        if (error == null) {
+                            CircularProgressIndicator()
+                            Spacer(Modifier.height(16.dp))
+                            Text("Loading the AI model…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+                        } else {
+                            Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(48.dp))
+                            Spacer(Modifier.height(16.dp))
+                            Text(error, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+                            Spacer(Modifier.height(16.dp))
+                            if (uiState.needsModel) {
+                                Button(onClick = { onNavigate(Screen.ModelConfig.route) }) { Text("Download a model") }
+                            } else {
+                                Button(onClick = viewModel::retrySetup) { Text("Try again") }
+                            }
                         }
-                    ) {
-                        CircularProgressIndicator()
-                        Spacer(Modifier.height(16.dp))
-                        Text("Preparing AI Environment…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
-                        Text("Optimizing session memory", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
@@ -308,12 +319,20 @@ fun AskScreen(
             onDismiss = { showNewPhotoSheet = false },
             onTakePhoto = {
                 showNewPhotoSheet = false
-                val file = File(context.cacheDir, "temp_photo_${System.currentTimeMillis()}.jpg")
-                val uri = FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
-                tempPhotoUri = uri
-                cameraLauncher.launch(uri)
+                val dir = File(context.cacheDir, "camera").apply { mkdirs() }
+                val file = File(dir, "chat_${System.currentTimeMillis()}.jpg")
+                cameraFilePath = file.absolutePath
+                try {
+                    cameraLauncher.launch(FileProvider.getUriForFile(context, "${context.packageName}.provider", file))
+                } catch (e: android.content.ActivityNotFoundException) {
+                    cameraFilePath = null
+                    Toast.makeText(context, "No camera app found", Toast.LENGTH_SHORT).show()
+                }
             },
-            onUploadPhoto = { showNewPhotoSheet = false; photoPickerLauncher.launch("image/*") }
+            onUploadPhoto = {
+                showNewPhotoSheet = false
+                photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            }
         )
     }
 
@@ -345,57 +364,53 @@ fun PermissionRationaleContent(
     ) {
         Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(48.dp), tint = MaterialTheme.colorScheme.primary)
         Spacer(Modifier.height(16.dp))
-        Text("Microphone Permission", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text("Microphone permission", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
         Text(
-            "PhotoLens needs microphone access to enable voice typing. This allows you to ask questions about your photos by speaking.",
+            "Allow microphone access to type your questions by voice.",
             style = MaterialTheme.typography.bodyLarge,
             textAlign = TextAlign.Center,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Spacer(Modifier.height(32.dp))
-        Button(onClick = onRequestPermission, modifier = Modifier.fillMaxWidth()) { Text("Grant Permission") }
+        Button(onClick = onRequestPermission, modifier = Modifier.fillMaxWidth()) { Text("Allow") }
         Spacer(Modifier.height(8.dp))
         OutlinedButton(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) { Text("Open Settings") }
-        TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text("Not Now") }
+        TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text("Not now") }
     }
 }
 
 @Composable
 fun ChatBubble(
     message: Message,
-    index: Int,
-    total: Int,
-    settings: com.photolens.data.model.AppSettings,
-    ttsManager: TtsManager,
     onCopy: () -> Unit,
     onShare: () -> Unit,
-    onRegenerate: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onSegmentChange: () -> Unit,
-    enableAutoplay: Boolean
+    onRegenerate: () -> Unit
 ) {
     val alignment = if (message.isUser) Alignment.End else Alignment.Start
-    val containerColor = if (message.isUser) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant
+    val containerColor = when {
+        message.isUser -> MaterialTheme.colorScheme.primary
+        message.isError -> MaterialTheme.colorScheme.errorContainer
+        else -> MaterialTheme.colorScheme.surfaceVariant
+    }
     val contentColor = if (message.isUser) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
     val shape = if (message.isUser) RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp)
     else RoundedCornerShape(16.dp, 16.dp, 16.dp, 4.dp)
-    val speakerLabel = if (message.isUser) "You said: " else "AI said: "
 
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = alignment
     ) {
-        if (!message.isUser && !message.thoughts.isNullOrEmpty()) {
-            ReasoningBlock(thoughts = message.thoughts, modifier = Modifier.padding(bottom = 4.dp).fillMaxWidth(0.85f))
-        }
-
         Box(modifier = Modifier.clip(shape).background(containerColor).padding(horizontal = 12.dp, vertical = 8.dp)) {
             if (message.isUser) {
                 Text(text = message.content, color = contentColor, style = MaterialTheme.typography.bodyLarge)
             } else {
-                val elements = remember(message.content) { parseMarkdown(message.content) }
-                MarkdownBody(elements = elements)
+                if (message.isStreaming && message.content.isEmpty()) {
+                    Text("…", color = contentColor, style = MaterialTheme.typography.bodyLarge)
+                } else {
+                    val elements = remember(message.content) { parseMarkdown(message.content) }
+                    MarkdownBody(elements = elements)
+                }
             }
         }
 
@@ -415,16 +430,6 @@ fun ChatBubble(
                     Icon(Icons.Default.Refresh, contentDescription = "Regenerate", modifier = Modifier.size(16.dp))
                 }
             }
-
-            ReaderComponent(
-                text = message.content,
-                settings = settings,
-                ttsManager = ttsManager,
-                onOpenSettings = onOpenSettings,
-                onSegmentChange = onSegmentChange,
-                enableAutoplay = enableAutoplay,
-                modifier = Modifier.padding(top = 8.dp).fillMaxWidth(0.85f)
-            )
         }
     }
 }
@@ -435,6 +440,7 @@ fun ChatInput(
     isSending: Boolean,
     isListening: Boolean,
     enabled: Boolean = true,
+    canAddPhoto: Boolean = true,
     onValueChange: (String) -> Unit,
     onClearInput: () -> Unit,
     onSend: () -> Unit,
@@ -447,7 +453,7 @@ fun ChatInput(
             modifier = Modifier.padding(8.dp).padding(bottom = 16.dp).navigationBarsPadding().imePadding(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onAddPhoto, enabled = enabled) {
+            IconButton(onClick = onAddPhoto, enabled = enabled && canAddPhoto) {
                 Icon(Icons.Default.AddPhotoAlternate, contentDescription = "Add photo")
             }
             Spacer(Modifier.width(4.dp))
@@ -456,7 +462,7 @@ fun ChatInput(
                 onValueChange = onValueChange,
                 modifier = Modifier.weight(1f),
                 placeholder = {
-                    Text(if (!enabled) "Initializing AI…" else if (isListening) "Listening…" else "Ask something…")
+                    Text(if (!enabled) "Loading AI…" else if (isListening) "Listening…" else "Ask something…")
                 },
                 maxLines = 4,
                 enabled = enabled && !isSending,
